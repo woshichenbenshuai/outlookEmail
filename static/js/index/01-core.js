@@ -1,4 +1,4 @@
-        /* global closeAllModals, debounce, ensureForwardingSettingsUI, handleGlobalGroupPointerMove, handleGlobalGroupPointerUp, initAccountListScroll, initAccountPageSizeSelect, initColorPicker, initEmailListScroll, loadGroups, loadTags, renderEmailList, scheduleEmailListLoadCheck, searchAccounts */
+        /* global applyPendingNewMailSync, closeAllModals, debounce, ensureForwardingSettingsUI, handleGlobalGroupPointerMove, handleGlobalGroupPointerUp, hasPendingNewMailSync, initAccountListScroll, initAccountPageSizeSelect, initAccountSearchInput, initAccountSearchScopeSelect, initAccountSelectionGestures, initColorPicker, initEmailListScroll, loadGroups, loadMoreCloudflareGlobalMessages, loadTags, renderEmailList, saveAccountSearchQueryPreference, scheduleEmailListLoadCheck, searchAccounts */
 
         // 全局状态
         let csrfToken = null;
@@ -53,6 +53,7 @@
         const REFRESH_STREAM_STALL_TIMEOUT_MS = 70000;
         const VERSION_STATUS_REQUEST_TIMEOUT_MS = 12000;
         const DOCKER_UPDATE_REQUEST_TIMEOUT_MS = 20000;
+        const UPDATE_NOTICE_SEEN_VERSION_KEY = 'outlook_update_notice_seen_latest_version';
         const DEFAULT_APP_TIME_ZONE = 'Asia/Shanghai';
         const FALLBACK_APP_TIME_ZONES = [
             'Asia/Shanghai',
@@ -72,6 +73,7 @@
         let showAccountCreatedAt = true;
         let showAccountSortOrder = false;
         let showGroupId = true;
+        let normalMailLocalRetentionEnabled = false;
 
         function isUntaggedTagFilterValue(value) {
             return String(value || '').trim() === UNTAGGED_TAG_FILTER_KEY;
@@ -164,6 +166,15 @@
 
         function shouldShowGroupId() {
             return showGroupId !== false;
+        }
+
+        function setNormalMailLocalRetentionEnabled(enabled) {
+            normalMailLocalRetentionEnabled = enabled === true;
+            return normalMailLocalRetentionEnabled;
+        }
+
+        function isNormalMailLocalRetentionEnabled() {
+            return normalMailLocalRetentionEnabled === true;
         }
 
         function parseDateInput(dateInput) {
@@ -416,8 +427,43 @@
             });
         }
 
+        function isNormalMailRetentionCache(cache) {
+            const method = String(cache?.method || '').trim().toLowerCase();
+            const methodLabel = String(cache?.method_label || '').trim().toLowerCase();
+            return cache?.local_retention === true
+                || method === 'local'
+                || methodLabel === 'local retention';
+        }
+
+        function invalidateNormalMailRetentionCaches(options = {}) {
+            Object.entries(emailListCache).forEach(([cacheKey, cacheValue]) => {
+                if (isNormalMailRetentionCache(cacheValue)) {
+                    delete emailListCache[cacheKey];
+                }
+            });
+
+            if (options.resetCurrentView === true && isNormalMailRetentionCache({
+                method: currentMethod,
+                local_retention: currentMethod === 'local'
+            })) {
+                currentEmails = [];
+                currentSkip = 0;
+                hasMoreEmails = false;
+                renderEmailList(currentEmails);
+                const methodTag = document.getElementById('methodTag');
+                if (methodTag) {
+                    methodTag.style.display = 'none';
+                }
+                const emailCount = document.getElementById('emailCount');
+                if (emailCount) {
+                    emailCount.textContent = '';
+                }
+            }
+        }
+
         function canLoadMoreEmails() {
-            if (isLoadingMore || !hasMoreEmails || !currentAccount || isTempEmailGroup) {
+            const isCloudflareGlobalList = currentMethod === 'cloudflare-admin';
+            if (isLoadingMore || !hasMoreEmails || !currentAccount || (isTempEmailGroup && !isCloudflareGlobalList)) {
                 return false;
             }
 
@@ -686,22 +732,33 @@
         }
 
         function refreshDockerUpdateButton() {
-            const updateButton = document.getElementById('appVersionDockerUpdateBtn');
-            if (!updateButton) return;
+            const updateButtons = [
+                document.getElementById('appVersionDockerUpdateBtn'),
+                document.getElementById('releaseNoticeDockerUpdateBtn'),
+            ].filter(Boolean);
+            if (!updateButtons.length) return;
 
             const enabled = dockerUpdateStatus?.enabled === true;
             const available = dockerUpdateStatus?.available === true;
             const running = dockerUpdateStatus?.state?.running === true;
             const updateAvailable = currentVersionStatusState === 'update_available';
-            const defaultLabel = updateButton.dataset.defaultLabel || 'Docker 更新';
-            const unavailableLabel = updateButton.dataset.unavailableLabel || '不可在线更新';
 
-            updateButton.hidden = !(enabled && updateAvailable);
-            updateButton.disabled = !available || running;
-            updateButton.textContent = running ? '更新中...' : (available ? defaultLabel : unavailableLabel);
-            updateButton.title = available
-                ? '启动 Docker 在线更新'
-                : (dockerUpdateStatus?.reason || 'Docker 更新不可用');
+            updateButtons.forEach(updateButton => {
+                const defaultLabel = updateButton.dataset.defaultLabel || 'Docker 更新';
+                const unavailableLabel = updateButton.dataset.unavailableLabel || '不可在线更新';
+
+                updateButton.hidden = !(enabled && updateAvailable);
+                updateButton.disabled = !available || running;
+                updateButton.textContent = running ? '更新中...' : (available ? defaultLabel : unavailableLabel);
+                updateButton.title = available
+                    ? '启动 Docker 在线更新'
+                    : (dockerUpdateStatus?.reason || 'Docker 更新不可用');
+            });
+
+            const dockerHint = document.getElementById('releaseNoticeDockerHint');
+            if (dockerHint) {
+                dockerHint.hidden = !updateAvailable || available;
+            }
         }
 
         async function loadDockerUpdateStatus(forceRefresh = false) {
@@ -772,8 +829,10 @@
             const confirmed = window.confirm('将启动 Docker 在线更新，容器可能会自动重启。确认继续？');
             if (!confirmed) return;
 
-            updateButton.disabled = true;
-            updateButton.textContent = '更新中...';
+            document.querySelectorAll('#appVersionDockerUpdateBtn, #releaseNoticeDockerUpdateBtn').forEach(button => {
+                button.disabled = true;
+                button.textContent = '更新中...';
+            });
 
             try {
                 const response = await fetchWithTimeout('/api/docker-update', {
@@ -854,6 +913,7 @@
                         throw new Error(payload.error || '版本状态获取失败');
                     }
                     applyVersionStatus(payload.version_status);
+                    showUpdateNoticeIfNeeded(payload.version_status);
                     return payload.version_status;
                 })
                 .catch(() => {
@@ -1066,6 +1126,7 @@
                 setShowAccountCreatedAt(String(data?.settings?.show_account_created_at) !== 'false');
                 setShowAccountSortOrder(String(data?.settings?.show_account_sort_order) === 'true');
                 setShowGroupId(String(data?.settings?.show_group_id) !== 'false');
+                setNormalMailLocalRetentionEnabled(String(data?.settings?.normal_mail_local_retention_enabled) === 'true');
                 return data?.settings || null;
             } catch (error) {
                 return null;
@@ -1074,6 +1135,8 @@
 
         // 初始化
         document.addEventListener('DOMContentLoaded', async function () {
+            // 初始化主题
+            initTheme();
             // 初始化 CSRF Token
             await initCSRFToken();
             await loadAppTimeZoneFromSettings();
@@ -1082,6 +1145,42 @@
             document.addEventListener('click', closeAccountActionMenus);
             document.addEventListener('click', handleGlobalChromeClick);
             document.addEventListener('click', handleGlobalTagFilterClick);
+            document.addEventListener('click', handleGlobalImportTagClick);
+            document.addEventListener('click', handleGlobalEditTagClick);
+            
+            // Dropdown menu click handling (for batch actions and navbar settings)
+            document.addEventListener('click', function(e) {
+                // Batch action dropdowns
+                const activeBatchDropdown = e.target.closest('.batch-dropdown');
+                const batchToggle = e.target.closest('.batch-dropdown .dropdown-toggle');
+                
+                document.querySelectorAll('.batch-dropdown').forEach(dropdown => {
+                    if (dropdown !== activeBatchDropdown) {
+                        dropdown.classList.remove('is-open');
+                    }
+                });
+                
+                if (batchToggle && activeBatchDropdown) {
+                    activeBatchDropdown.classList.toggle('is-open');
+                    e.stopPropagation();
+                }
+
+                // Navbar dropdowns
+                const activeNavDropdown = e.target.closest('.navbar-dropdown');
+                const navToggle = e.target.closest('.navbar-dropdown .dropdown-toggle');
+                
+                document.querySelectorAll('.navbar-dropdown').forEach(dropdown => {
+                    if (dropdown !== activeNavDropdown) {
+                        dropdown.classList.remove('is-open');
+                    }
+                });
+                
+                if (navToggle && activeNavDropdown) {
+                    activeNavDropdown.classList.toggle('is-open');
+                    e.stopPropagation();
+                }
+            });
+
             document.getElementById('importImapHost')?.addEventListener('input', updateImportHint);
             document.getElementById('importImapPort')?.addEventListener('input', updateImportHint);
             document.getElementById('oauthEmailInput')?.addEventListener('input', invalidateRefreshTokenPreview);
@@ -1125,10 +1224,14 @@
                 loadTags();
             }
             initColorPicker();
-            initColorPicker();
             initEmailListScroll();
             initAccountListScroll();
             initAccountPageSizeSelect();
+            initAccountSearchScopeSelect();
+            initAccountSearchInput();
+            if (typeof initAccountSelectionGestures === 'function') {
+                initAccountSelectionGestures();
+            }
             window.addEventListener('pointermove', handleGlobalGroupPointerMove, { passive: false });
             window.addEventListener('pointerup', handleGlobalGroupPointerUp);
             window.addEventListener('pointercancel', handleGlobalGroupPointerUp);
@@ -1136,14 +1239,173 @@
             // 绑定搜索框事件
             const searchInput = document.getElementById('globalSearch');
             if (searchInput) {
-                const debouncedSearch = debounce((e) => {
-                    searchAccounts(e.target.value);
+                const debouncedSearch = debounce((value) => {
+                    searchAccounts(value);
                 }, 300);
-                searchInput.addEventListener('input', debouncedSearch);
+                searchInput.addEventListener('input', function (event) {
+                    saveAccountSearchQueryPreference(event.target.value);
+                    debouncedSearch(event.target.value);
+                });
             }
 
+            // 初始化折叠状态和极简模式状态
+            initGroupPanelCollapseState();
+            initAccountMinimalModeState();
+
             syncResponsiveUI();
+            handleExtensionLaunchHash();
         });
+
+        function handleExtensionLaunchHash() {
+            const action = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
+            if (!action) {
+                return;
+            }
+
+            const actions = {
+                'settings': () => typeof showSettingsModal === 'function' && showSettingsModal(),
+                'refresh': () => typeof showRefreshModal === 'function' && showRefreshModal(true),
+                'export': () => typeof showExportModal === 'function' && showExportModal(),
+                'import': () => typeof showAddAccountModal === 'function' && showAddAccountModal(),
+                'oauth': () => typeof showGetRefreshTokenModal === 'function' && showGetRefreshTokenModal(),
+                'tags': () => typeof showTagManagementModal === 'function' && showTagManagementModal(),
+            };
+
+            const openAction = actions[action];
+            if (!openAction) {
+                return;
+            }
+
+            window.setTimeout(openAction, 250);
+        }
+
+        function getCurrentReleaseNoticeVersion() {
+            const modalVersion = document.getElementById('releaseNoticeModal')?.dataset?.latestVersion;
+            return String(modalVersion || '').trim();
+        }
+
+        function getSeenReleaseNoticeVersion() {
+            try {
+                return localStorage.getItem(UPDATE_NOTICE_SEEN_VERSION_KEY) || '';
+            } catch (error) {
+                return '';
+            }
+        }
+
+        function markReleaseNoticeSeen(version) {
+            try {
+                localStorage.setItem(UPDATE_NOTICE_SEEN_VERSION_KEY, String(version || ''));
+            } catch (error) {
+                // localStorage 不可用时不阻断主界面。
+            }
+        }
+
+        function renderReleaseNotice(versionStatus = {}) {
+            const modal = document.getElementById('releaseNoticeModal');
+            if (!modal) {
+                return false;
+            }
+
+            const currentVersion = String(versionStatus.current_version || '').trim();
+            const latestVersion = String(versionStatus.latest_version || '').trim();
+            const updateUrl = String(versionStatus.update_url || versionStatus.changelog_url || '').trim();
+            const changelogUrl = String(versionStatus.changelog_url || updateUrl || '').trim();
+            const releaseNotes = versionStatus.release_notes || {};
+            const noteEntries = Array.isArray(releaseNotes.entries) && releaseNotes.entries.length > 0
+                ? releaseNotes.entries.slice(0, 3)
+                : [{
+                    title: releaseNotes.title || latestVersion || '更新内容',
+                    items: Array.isArray(releaseNotes.items) ? releaseNotes.items : [],
+                }];
+            const hint = String(versionStatus.hint || '发现新版本').trim();
+
+            modal.dataset.latestVersion = latestVersion;
+
+            const summaryEl = document.getElementById('releaseNoticeVersionSummary');
+            if (summaryEl) {
+                summaryEl.textContent = `当前版本：${currentVersion || '-'} / 最新版本：${latestVersion || '-'}`;
+            }
+
+            const listEl = document.getElementById('releaseNoticeNotesList');
+            if (listEl) {
+                const cards = noteEntries
+                    .map((entry, index) => {
+                        const entryTitle = String(entry?.title || (index === 0 ? latestVersion : '更新内容')).trim();
+                        const entryItems = Array.isArray(entry?.items) ? entry.items : [];
+                        const itemsMarkup = entryItems.length > 0
+                            ? entryItems.map(item => `<li>${escapeHtml(String(item || ''))}</li>`).join('')
+                            : '<li>暂时无法获取更新内容，可查看完整更新日志。</li>';
+                        const badgeMarkup = index === 0 ? '<span class="release-notice-badge">最新</span>' : '';
+                        return `
+                            <div class="release-notice-card release-notice-entry">
+                                <div class="release-notice-entry-header">
+                                    <div class="release-notice-card-title">${escapeHtml(entryTitle)}</div>
+                                    ${badgeMarkup}
+                                </div>
+                                <ul>${itemsMarkup}</ul>
+                            </div>
+                        `;
+                    })
+                    .join('');
+                listEl.innerHTML = cards || `
+                    <div class="release-notice-card release-notice-entry">
+                        <div class="release-notice-entry-header">
+                            <div class="release-notice-card-title">更新内容</div>
+                            <span class="release-notice-badge">最新</span>
+                        </div>
+                        <ul><li>暂时无法获取更新内容，可查看完整更新日志。</li></ul>
+                    </div>
+                `;
+            }
+
+            const hintEl = document.getElementById('releaseNoticeHint');
+            if (hintEl) {
+                hintEl.textContent = `${hint}。此提示每个新版本只会显示一次。`;
+            }
+
+            const changelogLink = document.getElementById('releaseNoticeChangelogLink');
+            if (changelogLink && changelogUrl) {
+                changelogLink.href = changelogUrl;
+            }
+
+            const updateLink = document.getElementById('releaseNoticeUpdateLink');
+            if (updateLink && updateUrl) {
+                updateLink.href = updateUrl;
+            }
+
+            return true;
+        }
+
+        function showUpdateNoticeIfNeeded(versionStatus = {}) {
+            const latestVersion = String(versionStatus.latest_version || '').trim();
+            if (String(versionStatus.status || '') !== 'update_available' || !latestVersion) {
+                return;
+            }
+
+            if (getSeenReleaseNoticeVersion() === latestVersion) {
+                return;
+            }
+
+            if (!renderReleaseNotice(versionStatus)) {
+                return;
+            }
+            showModal('releaseNoticeModal');
+        }
+
+        function markCurrentReleaseNoticeSeen() {
+            const currentVersion = getCurrentReleaseNoticeVersion();
+            if (currentVersion) {
+                markReleaseNoticeSeen(currentVersion);
+            }
+        }
+
+        function dismissReleaseNotice() {
+            markCurrentReleaseNoticeSeen();
+            hideModal('releaseNoticeModal');
+        }
+
+        window.dismissReleaseNotice = dismissReleaseNotice;
+        window.markCurrentReleaseNoticeSeen = markCurrentReleaseNoticeSeen;
 
         function closeAccountActionMenus() {
             document.querySelectorAll('.account-item.menu-open').forEach(item => {
@@ -1158,6 +1420,26 @@
         function handleGlobalTagFilterClick(event) {
             if (!event.target.closest('#tagFilterDropdown')) {
                 closeTagFilterDropdown();
+            }
+        }
+
+        function closeImportTagDropdown() {
+            document.getElementById('importTagFilterDropdown')?.classList.remove('open');
+        }
+
+        function handleGlobalImportTagClick(event) {
+            if (!event.target.closest('#importTagFilterDropdown')) {
+                closeImportTagDropdown();
+            }
+        }
+
+        function closeEditTagDropdown() {
+            document.getElementById('editTagFilterDropdown')?.classList.remove('open');
+        }
+
+        function handleGlobalEditTagClick(event) {
+            if (!event.target.closest('#editTagFilterDropdown')) {
+                closeEditTagDropdown();
             }
         }
 
@@ -1199,6 +1481,8 @@
 
                     if (action === 'copy') {
                         copyEmail(accountEmail);
+                    } else if (action === 'share') {
+                        showCreateEmailShareModal(accountId, accountEmail);
                     } else if (action === 'forwardingLogs') {
                         showAccountForwardingLogs(accountId, accountEmail);
                     } else if (action === 'toggleStatus') {
@@ -1215,6 +1499,11 @@
         // 初始化颜色选择器
         function initColorPicker() {
             document.querySelectorAll('.color-option').forEach(option => {
+                if (option.dataset.colorPickerBound === 'true') {
+                    return;
+                }
+
+                option.dataset.colorPickerBound = 'true';
                 option.addEventListener('click', function () {
                     document.querySelectorAll('.color-option').forEach(o => o.classList.remove('selected'));
                     this.classList.add('selected');
@@ -1235,8 +1524,34 @@
         }
 
         // 加载更多邮件
+        function buildLoadMoreEmailsUrl(nextSkip) {
+            const query = new URLSearchParams({
+                method: currentMethod,
+                folder: currentFolder,
+                skip: String(nextSkip),
+                top: '20'
+            });
+            const cache = getEmailListCacheEntry(currentAccount, currentFolder);
+            if (currentMethod === 'local' || cache?.local_retention === true) {
+                query.set('source', 'local');
+            }
+            return `/api/emails/${encodeURIComponent(currentAccount)}?${query.toString()}`;
+        }
+
         async function loadMoreEmails() {
             if (isLoadingMore || !hasMoreEmails) return;
+            if (currentMethod === 'cloudflare-admin') {
+                if (typeof loadMoreCloudflareGlobalMessages === 'function') {
+                    return loadMoreCloudflareGlobalMessages();
+                }
+                return;
+            }
+
+            if (typeof hasPendingNewMailSync === 'function'
+                && typeof applyPendingNewMailSync === 'function'
+                && hasPendingNewMailSync(currentAccount, currentFolder)) {
+                applyPendingNewMailSync();
+            }
 
             isLoadingMore = true;
             const nextSkip = Math.max(Number(currentSkip) || 0, Array.isArray(currentEmails) ? currentEmails.length : 0);
@@ -1260,7 +1575,7 @@
 
             try {
                 const response = await fetchWithTimeout(
-                    `/api/emails/${encodeURIComponent(currentAccount)}?method=${currentMethod}&folder=${currentFolder}&skip=${nextSkip}&top=20`,
+                    buildLoadMoreEmailsUrl(nextSkip),
                     {
                         timeoutMs: EMAIL_LIST_REQUEST_TIMEOUT_MS,
                         timeoutMessage: '加载更多邮件超时，请稍后重试'
@@ -1296,6 +1611,10 @@
                             if (data.method) {
                                 emailListCache[cacheKey].method_label = data.method;
                             }
+                            if (data.local_retention === true) {
+                                emailListCache[cacheKey].local_retention = true;
+                                emailListCache[cacheKey].local_retention_count = Number(data.count) || currentEmails.length;
+                            }
                             if (currentFolder === 'all' && data.folder_summaries) {
                                 emailListCache[cacheKey].folder_summaries = mergeFolderSummaries(
                                     emailListCache[cacheKey].folder_summaries,
@@ -1311,6 +1630,8 @@
                                 method: currentMethod,
                                 method_label: data.method || currentMethod,
                                 derived_from: null,
+                                local_retention: data.local_retention === true,
+                                local_retention_count: Number(data.count) || currentEmails.length,
                                 folder_summaries: currentFolder === 'all'
                                     ? normalizeFolderSummaries(data.folder_summaries)
                                     : undefined
@@ -1509,10 +1830,19 @@
         }
 
         // 显示刷新错误信息
-        function showRefreshError(accountId, errorMessage, accountEmail) {
+        function showRefreshError(accountId, errorMessage, accountEmail, accountType = 'outlook') {
             showModal('refreshErrorModal');
             document.getElementById('refreshErrorEmail').textContent = `账号：${accountEmail || '未知'}`;
             document.getElementById('refreshErrorMessage').textContent = errorMessage;
+            const reauthorizeBtn = document.getElementById('reauthorizeAccountFromErrorBtn');
+            const canReauthorize = !!accountId && String(accountType || 'outlook').toLowerCase() !== 'imap';
+            if (reauthorizeBtn) {
+                reauthorizeBtn.style.display = canReauthorize ? '' : 'none';
+                reauthorizeBtn.onclick = function () {
+                    hideRefreshErrorModal();
+                    showReauthorizeAccountModal({ id: accountId, email: accountEmail || '' });
+                };
+            }
             document.getElementById('editAccountFromErrorBtn').onclick = function () {
                 hideRefreshErrorModal();
                 showEditAccountModal(accountId);
@@ -1997,8 +2327,13 @@ ${details}
         function updateCurrentGroupHeader(group = null, titleOverride = '') {
             const nameEl = document.getElementById('currentGroupName');
             const idBadgeEl = document.getElementById('currentGroupIdBadge');
+            const refreshBtn = document.getElementById('refreshAccountListBtn');
             if (!nameEl || !idBadgeEl) {
                 return;
+            }
+
+            if (refreshBtn) {
+                refreshBtn.style.display = (group || titleOverride) ? 'inline-flex' : 'none';
             }
 
             if (titleOverride) {
@@ -2020,3 +2355,114 @@ ${details}
             idBadgeEl.textContent = badgeText;
             idBadgeEl.style.display = badgeText ? 'inline-flex' : 'none';
         }
+
+        // ------------------ 折叠分组栏 & 极简模式 ------------------
+        function initGroupPanelCollapseState() {
+            const isCollapsed = localStorage.getItem('outlook_group_panel_collapsed') === 'true';
+            document.body.classList.toggle('group-panel-collapsed', isCollapsed);
+
+            const collapseBtn = document.getElementById('collapseGroupPanelBtn');
+            const expandBtn = document.getElementById('expandGroupPanelBtn');
+            if (collapseBtn) collapseBtn.setAttribute('aria-expanded', !isCollapsed);
+            if (expandBtn) expandBtn.setAttribute('aria-expanded', isCollapsed);
+        }
+
+        function toggleGroupPanelCollapse() {
+            const isCollapsed = !document.body.classList.contains('group-panel-collapsed');
+            document.body.classList.toggle('group-panel-collapsed', isCollapsed);
+            localStorage.setItem('outlook_group_panel_collapsed', String(isCollapsed));
+
+            const collapseBtn = document.getElementById('collapseGroupPanelBtn');
+            const expandBtn = document.getElementById('expandGroupPanelBtn');
+            if (collapseBtn) collapseBtn.setAttribute('aria-expanded', !isCollapsed);
+            if (expandBtn) expandBtn.setAttribute('aria-expanded', isCollapsed);
+
+            if (typeof syncResponsiveUI === 'function') {
+                syncResponsiveUI();
+            }
+        }
+
+        function initAccountMinimalModeState() {
+            const isMinimal = localStorage.getItem('outlook_account_list_minimal') === 'true';
+            const panel = document.getElementById('accountPanel');
+            const btn = document.getElementById('accountMinimalBtn');
+            if (panel) {
+                panel.classList.toggle('minimal-mode', isMinimal);
+            }
+            if (btn) {
+                btn.classList.toggle('active', isMinimal);
+                btn.setAttribute('aria-pressed', isMinimal ? 'true' : 'false');
+                btn.title = isMinimal ? '切换详细展示' : '切换极简展示';
+            }
+        }
+
+        function toggleAccountMinimalMode() {
+            const panel = document.getElementById('accountPanel');
+            const btn = document.getElementById('accountMinimalBtn');
+            if (!panel) return;
+
+            const isMinimal = !panel.classList.contains('minimal-mode');
+            panel.classList.toggle('minimal-mode', isMinimal);
+            localStorage.setItem('outlook_account_list_minimal', String(isMinimal));
+
+            if (btn) {
+                btn.classList.toggle('active', isMinimal);
+                btn.setAttribute('aria-pressed', isMinimal ? 'true' : 'false');
+                btn.title = isMinimal ? '切换详细展示' : '切换极简展示';
+            }
+        }
+
+        // ==================== 主题与列表刷新相关 ====================
+        function initTheme() {
+            const savedTheme = localStorage.getItem('theme');
+            const currentTheme = savedTheme || 'light';
+            document.documentElement.setAttribute('data-theme', currentTheme);
+            updateThemeToggleIcons(currentTheme);
+        }
+
+        function toggleTheme() {
+            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+            const newTheme = isDark ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', newTheme);
+            localStorage.setItem('theme', newTheme);
+            updateThemeToggleIcons(newTheme);
+        }
+
+        function updateThemeToggleIcons(theme) {
+            const sunIcon = document.querySelector('#desktopThemeToggleBtn .sun-icon');
+            const moonIcon = document.querySelector('#desktopThemeToggleBtn .moon-icon');
+            if (sunIcon && moonIcon) {
+                if (theme === 'dark') {
+                    sunIcon.style.display = 'block';
+                    moonIcon.style.display = 'none';
+                } else {
+                    sunIcon.style.display = 'none';
+                    moonIcon.style.display = 'block';
+                }
+            }
+        }
+
+        async function refreshCurrentAccountList() {
+            const refreshBtn = document.getElementById('refreshAccountListBtn');
+            if (refreshBtn) {
+                refreshBtn.classList.add('spinning');
+                refreshBtn.disabled = true;
+            }
+            try {
+                if (window.isTempEmailGroup && typeof window.loadTempEmails === 'function') {
+                    await window.loadTempEmails(true);
+                } else if (window.currentGroupId && typeof window.loadAccountsByGroup === 'function') {
+                    await window.loadAccountsByGroup(window.currentGroupId, true);
+                }
+            } catch (e) {
+                console.error(e);
+            } finally {
+                if (refreshBtn) {
+                    refreshBtn.classList.remove('spinning');
+                    refreshBtn.disabled = false;
+                }
+            }
+        }
+
+        window.toggleTheme = toggleTheme;
+        window.refreshCurrentAccountList = refreshCurrentAccountList;

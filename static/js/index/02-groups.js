@@ -1,6 +1,227 @@
-        /* global ACCOUNT_LIST_DEFAULT_PAGE_SIZE, ACCOUNT_LIST_MAX_PAGE_SIZE, accountListPageSize, accountListRequestSeq, accountPaginationState, accountsCache, closeAllModals, currentAccount, currentAccountListSource, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentSkip, currentSortBy, currentSortOrder, deleteAccount, editingGroupId, escapeHtml, formatAbsoluteDateTime, generateTempEmail, groups, handleApiError, hasMoreEmails, hideModal, isMobileLayout, isTempEmailGroup, loadTempEmails, localStorage, matchesSelectedTagFilters, normalizeTagFilterSelectionValue, openMobilePanel, renderEmptyStateMarkup, renderTempEmailList, resetSelectedAccountView, selectedColor, selectedTagFilters, setModalVisible, shouldShowAccountCreatedAt, shouldShowAccountSortOrder, showAddAccountModal, showGetRefreshTokenModal, showModal, showRefreshError, showTagManagementModal, showToast, suppressGroupClickUntil, tempEmailGroupId, updateCurrentGroupHeader, updateMobileContext */
+        /* global ACCOUNT_LIST_DEFAULT_PAGE_SIZE, ACCOUNT_LIST_MAX_PAGE_SIZE, accountListPageSize, accountListRequestSeq, accountPaginationState, accountSelectionMode, accountsCache, closeAllModals, currentAccount, currentAccountListSource, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentSkip, currentSortBy, currentSortOrder, deleteAccount, editingGroupId, escapeHtml, formatAbsoluteDateTime, generateTempEmail, groups, handleAccountRowSelectionClick, handleAccountSelectionCheckboxClick, handleApiError, hasMoreEmails, hideModal, isMobileLayout, isTempEmailGroup, loadCloudflareChannelsForImport, loadTempEmails, localStorage, matchesSelectedTagFilters, normalizeTagFilterSelectionValue, openMobilePanel, renderEmptyStateMarkup, renderTempEmailList, resetSelectedAccountView, selectedColor, selectedTagFilters, setModalVisible, shouldShowAccountCreatedAt, shouldShowAccountSortOrder, showAddAccountModal, showGetRefreshTokenModal, showModal, showRefreshError, showTagManagementModal, showToast, suppressGroupClickUntil, tempEmailGroupId, toggleAccountSelectionMode, updateCurrentGroupHeader, updateMobileContext */
 
         // ==================== 分组相关 ====================
+
+        const ACCOUNT_SEARCH_MAX_TERMS = 200;
+        const ACCOUNT_SEARCH_QUERY_STORAGE_KEY = 'outlook_account_search_query';
+        const ACCOUNT_SORT_STORAGE_KEY = 'outlook_account_sort';
+        const ACCOUNT_TAG_FILTER_STORAGE_KEY = 'outlook_account_tag_filters';
+        const GROUP_COLLAPSED_STORAGE_PREFIX = 'outlook_group_collapsed_';
+        let groupTree = [];
+
+        function normalizeGroupLevel(group) {
+            const level = Number(group?.level || 1);
+            return Math.max(1, Math.min(3, Number.isFinite(level) ? level : 1));
+        }
+
+        function normalizeGroupParentId(value) {
+            const parentId = Number(value);
+            return Number.isFinite(parentId) && parentId > 0 ? parentId : null;
+        }
+
+        function isSystemGroup(group) {
+            return !!(group && (group.is_system === 1 || group.name === '临时邮箱'));
+        }
+
+        function getGroupById(groupId) {
+            return groups.find(group => Number(group.id) === Number(groupId)) || null;
+        }
+
+        function sortGroupsForTree(left, right) {
+            if (left.name === '临时邮箱' && right.name !== '临时邮箱') return -1;
+            if (right.name === '临时邮箱' && left.name !== '临时邮箱') return 1;
+            const leftOrder = Number(left.sort_order || 0);
+            const rightOrder = Number(right.sort_order || 0);
+            if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+            return Number(left.id) - Number(right.id);
+        }
+
+        function buildGroupTree(flatGroups) {
+            const nodeMap = new Map();
+            (flatGroups || []).forEach(group => {
+                nodeMap.set(Number(group.id), { ...group, children: [] });
+            });
+
+            const roots = [];
+            nodeMap.forEach(node => {
+                const parentId = normalizeGroupParentId(node.parent_id);
+                const parent = parentId ? nodeMap.get(parentId) : null;
+                if (parent) {
+                    parent.children.push(node);
+                } else {
+                    roots.push(node);
+                }
+            });
+
+            function sortNodeChildren(nodes) {
+                nodes.sort(sortGroupsForTree);
+                nodes.forEach(node => sortNodeChildren(node.children));
+            }
+
+            sortNodeChildren(roots);
+            return roots;
+        }
+
+        function flattenGroupTree(nodes = groupTree) {
+            const result = [];
+            function visit(nodeList) {
+                nodeList.forEach(node => {
+                    result.push(node);
+                    if (node.children?.length) {
+                        visit(node.children);
+                    }
+                });
+            }
+            visit(nodes || []);
+            return result;
+        }
+
+        function getGroupChildren(groupId) {
+            return groups
+                .filter(group => normalizeGroupParentId(group.parent_id) === Number(groupId))
+                .sort(sortGroupsForTree);
+        }
+
+        function getGroupDescendantIds(groupId) {
+            const result = [];
+            function visit(currentId) {
+                getGroupChildren(currentId).forEach(child => {
+                    result.push(Number(child.id));
+                    visit(Number(child.id));
+                });
+            }
+            visit(Number(groupId));
+            return result;
+        }
+
+        function getGroupSubtreeDepth(groupId) {
+            const children = getGroupChildren(groupId);
+            if (!children.length) {
+                return 1;
+            }
+            return 1 + Math.max(...children.map(child => getGroupSubtreeDepth(Number(child.id))));
+        }
+
+        function isGroupCollapsed(groupId) {
+            return localStorage.getItem(`${GROUP_COLLAPSED_STORAGE_PREFIX}${groupId}`) === '1';
+        }
+
+        function setGroupCollapsed(groupId, collapsed) {
+            const key = `${GROUP_COLLAPSED_STORAGE_PREFIX}${groupId}`;
+            if (collapsed) {
+                localStorage.setItem(key, '1');
+            } else {
+                localStorage.removeItem(key);
+            }
+        }
+
+        function expandAncestors(groupId) {
+            let changed = false;
+            let current = getGroupById(groupId);
+            const visited = new Set();
+            while (current && normalizeGroupParentId(current.parent_id) && !visited.has(Number(current.id))) {
+                visited.add(Number(current.id));
+                const parentId = normalizeGroupParentId(current.parent_id);
+                if (isGroupCollapsed(parentId)) {
+                    setGroupCollapsed(parentId, false);
+                    changed = true;
+                }
+                current = getGroupById(parentId);
+            }
+            return changed;
+        }
+
+        function toggleGroupCollapsed(event, groupId) {
+            event.stopPropagation();
+            setGroupCollapsed(groupId, !isGroupCollapsed(groupId));
+            renderGroupList(groups);
+        }
+
+        function canMoveGroupToParent(groupId, targetParentId) {
+            const source = getGroupById(groupId);
+            if (!source || isSystemGroup(source) || Number(source.id) === 1) {
+                return false;
+            }
+            const normalizedTargetParentId = normalizeGroupParentId(targetParentId);
+            if (!normalizedTargetParentId) {
+                return true;
+            }
+            if (Number(groupId) === normalizedTargetParentId) {
+                return false;
+            }
+            const targetParent = getGroupById(normalizedTargetParentId);
+            if (!targetParent || isSystemGroup(targetParent) || normalizeGroupLevel(targetParent) >= 3) {
+                return false;
+            }
+            if (getGroupDescendantIds(groupId).includes(normalizedTargetParentId)) {
+                return false;
+            }
+            return normalizeGroupLevel(targetParent) + getGroupSubtreeDepth(groupId) <= 3;
+        }
+
+        function getSiblingGroupIds(parentId, excludeGroupId = null) {
+            const normalizedParentId = normalizeGroupParentId(parentId);
+            return groups
+                .filter(group => {
+                    if (isSystemGroup(group)) return false;
+                    if (Number(group.id) === 1) return false;
+                    if (excludeGroupId !== null && Number(group.id) === Number(excludeGroupId)) return false;
+                    return normalizeGroupParentId(group.parent_id) === normalizedParentId;
+                })
+                .sort(sortGroupsForTree)
+                .map(group => Number(group.id));
+        }
+
+        function isLastChild(group) {
+            const parentId = normalizeGroupParentId(group.parent_id);
+            const siblings = groups
+                .filter(g => !isSystemGroup(g) && Number(g.id) !== 1 && normalizeGroupParentId(g.parent_id) === parentId)
+                .sort(sortGroupsForTree);
+            if (siblings.length === 0) return true;
+            return Number(siblings[siblings.length - 1].id) === Number(group.id);
+        }
+
+        function getGroupOptionLabel(group) {
+            if (isSystemGroup(group) || Number(group.id) === 1) {
+                return normalizeGroupName(group.name);
+            }
+
+            const level = normalizeGroupLevel(group);
+            if (level === 1) {
+                return normalizeGroupName(group.name);
+            }
+
+            let prefix = '';
+            if (level === 3) {
+                const parent = getGroupById(group.parent_id);
+                if (parent) {
+                    if (isLastChild(parent)) {
+                        prefix += '\u00A0\u00A0\u00A0';
+                    } else {
+                        prefix += '│\u00A0\u00A0';
+                    }
+                }
+            }
+
+            if (isLastChild(group)) {
+                prefix += '└─\u00A0';
+            } else {
+                prefix += '├─\u00A0';
+            }
+
+            return `${prefix}${normalizeGroupName(group.name)}`;
+        }
+
+        function renderGroupOptions({ includeTemp = true, placeholder = '' } = {}) {
+            const optionGroups = flattenGroupTree(groupTree).filter(group => includeTemp || !isSystemGroup(group));
+            const options = optionGroups.map(group =>
+                `<option value="${group.id}">${escapeHtml(getGroupOptionLabel(group))}</option>`
+            );
+            if (placeholder) {
+                options.unshift(`<option value="">${escapeHtml(placeholder)}</option>`);
+            }
+            return options.join('');
+        }
 
         // 加载分组列表
         async function loadGroups() {
@@ -13,18 +234,12 @@
 
                 if (data.success) {
                     groups = data.groups;
+                    groupTree = buildGroupTree(groups);
 
                     // 找到临时邮箱分组
                     const tempGroup = groups.find(g => g.name === '临时邮箱');
                     if (tempGroup) {
                         tempEmailGroupId = tempGroup.id;
-                    }
-
-                    renderGroupList(data.groups);
-                    updateGroupSelects();
-                    if (document.getElementById('addGroupModal').classList.contains('show')) {
-                        const currentSortValue = parseInt(document.getElementById('groupSortPosition')?.value || '');
-                        updateGroupSortPositionOptions(editingGroupId, Number.isNaN(currentSortValue) ? null : currentSortValue);
                     }
 
                     // 获取本地缓存的分组 ID（如果有的话）
@@ -37,6 +252,19 @@
                             const tempMatch = groups.find(g => g.name === '临时邮箱');
                             currentGroupId = tempMatch ? tempMatch.id : groups[0].id;
                         }
+                    }
+
+                    if (currentGroupId) {
+                        expandAncestors(currentGroupId);
+                    }
+
+                    renderGroupList(data.groups);
+                    updateGroupSelects();
+                    if (document.getElementById('addGroupModal').classList.contains('show')) {
+                        const currentSortValue = parseInt(document.getElementById('groupSortPosition')?.value || '');
+                        const parentId = normalizeGroupParentId(document.getElementById('groupParentSelect')?.value);
+                        updateParentGroupSelect(parentId, editingGroupId);
+                        updateGroupSortPositionOptions(editingGroupId, Number.isNaN(currentSortValue) ? null : currentSortValue, parentId);
                     }
 
                     // 如果有了选中的分组，高亮分组并刷新邮箱面板
@@ -70,10 +298,12 @@
         }
 
         // 渲染分组列表
-        function renderGroupList(groups) {
+        function renderGroupList(flatGroups) {
             const container = document.getElementById('groupList');
+            const sourceGroups = Array.isArray(flatGroups) ? flatGroups : groups;
 
-            if (groups.length === 0) {
+            groupTree = buildGroupTree(sourceGroups);
+            if (!sourceGroups.length) {
                 container.innerHTML = renderEmptyStateMarkup('📁', '暂无分组', {
                     onAction: 'loadGroups()',
                     actionTitle: '刷新分组列表'
@@ -81,60 +311,86 @@
                 return;
             }
 
-            container.innerHTML = groups.map(group => {
-                const isSystem = group.is_system === 1 || group.name === '临时邮箱';
+            container.innerHTML = renderGroupTree(groupTree);
+        }
+
+        function renderGroupTree(nodes) {
+            return nodes.map(group => {
+                const isSystem = isSystemGroup(group);
                 const isTempGroup = group.name === '临时邮箱';
                 const isDefault = group.id === 1;
+                const isMovable = !isSystem && !isDefault;
                 const isDragging = groupDragState.isDragging && groupDragState.groupId === group.id;
+                const level = normalizeGroupLevel(group);
+                const hasChildren = Array.isArray(group.children) && group.children.length > 0;
+                const collapsed = hasChildren && isGroupCollapsed(group.id);
                 const groupName = normalizeGroupName(group.name);
                 const groupIdBadgeText = formatGroupIdBadgeText(group.id);
+                const count = group.descendant_account_count ?? group.account_count ?? 0;
 
                 return `
-                    <div class="group-item ${currentGroupId === group.id ? 'active' : ''} ${isTempGroup ? 'temp-email-group' : ''} ${!isTempGroup ? 'draggable' : ''} ${isDragging ? 'dragging' : ''}"
-                         data-group-id="${group.id}"
-                         ${!isTempGroup ? `onpointerdown="handleGroupPointerDown(event, ${group.id})"` : ''}
-                         onclick="handleGroupClick(event, ${group.id})">
+                    <div class="group-item level-${level} ${currentGroupId === group.id ? 'active' : ''} ${isTempGroup ? 'temp-email-group' : ''} ${isMovable ? 'draggable' : ''} ${isDragging ? 'dragging' : ''}"
+                          data-group-id="${group.id}"
+                          data-parent-id="${normalizeGroupParentId(group.parent_id) || ''}"
+                          data-level="${level}"
+                          ${isMovable ? `onpointerdown="handleGroupPointerDown(event, ${group.id})"` : ''}
+                          onclick="handleGroupClick(event, ${group.id})">
                         <div class="group-row-1">
+                            ${hasChildren && !isTempGroup ? `<button type="button" class="group-toggle ${collapsed ? 'collapsed' : ''}" onclick="toggleGroupCollapsed(event, ${group.id})" title="${collapsed ? '展开' : '折叠'}">▾</button>` : '<span class="group-toggle-spacer"></span>'}
                             <div class="group-color" style="background-color: ${group.color || '#666'}"></div>
                             <span class="group-name">${escapeHtml(groupName)}${isTempGroup ? ' ⚡' : ''}</span>
-                        </div>
-                        <div class="group-row-2">
-                            <div class="group-meta">
-                                ${groupIdBadgeText ? `<span class="group-id-badge">${escapeHtml(groupIdBadgeText)}</span>` : ''}
-                                <span class="group-count">${group.account_count || 0} 个邮箱</span>
-                            </div>
+                            <span class="group-count">${count || 0}</span>
                             <div class="group-actions">
                                 ${!isSystem ? `<button class="group-action-btn" onclick="event.stopPropagation(); editGroup(${group.id})" title="编辑">✏️</button>` : ''}
                                 ${!isDefault && !isSystem ? `<button class="group-action-btn" onclick="event.stopPropagation(); deleteGroup(${group.id})" title="删除">🗑️</button>` : ''}
                             </div>
                         </div>
+                        ${groupIdBadgeText ? `
+                        <div class="group-row-2">
+                            <div class="group-meta">
+                                <span class="group-id-badge">${escapeHtml(groupIdBadgeText)}</span>
+                            </div>
+                        </div>
+                        ` : ''}
                     </div>
+                    ${hasChildren && !collapsed ? renderGroupTree(group.children) : ''}
                 `;
             }).join('');
         }
 
         function getMovableGroups() {
-            return groups.filter(group => group.name !== '临时邮箱');
+            return groups.filter(group => !isSystemGroup(group) && Number(group.id) !== 1);
         }
 
-        function reorderGroupData(orderIds) {
-            const tempGroups = groups.filter(group => group.name === '临时邮箱');
-            const movableMap = new Map(getMovableGroups().map(group => [group.id, group]));
-            groups = [...tempGroups, ...orderIds.map(id => movableMap.get(id)).filter(Boolean)];
+        function reorderGroupData(orderIds, parentId = null) {
+            const orderMap = new Map(orderIds.map((id, index) => [Number(id), index + 1]));
+            groups = groups.map(group => {
+                if (normalizeGroupParentId(group.parent_id) !== normalizeGroupParentId(parentId) || !orderMap.has(Number(group.id))) {
+                    return group;
+                }
+                return { ...group, sort_order: orderMap.get(Number(group.id)) };
+            });
+            groupTree = buildGroupTree(groups);
         }
 
-        function getGroupSortPositionCount(editingId = null) {
-            const movableGroups = groups.filter(group => group.name !== '临时邮箱' && group.id !== editingId);
+        function getGroupSortPositionCount(editingId = null, parentId = null) {
+            const normalizedParentId = normalizeGroupParentId(parentId);
+            const movableGroups = groups.filter(group =>
+                !isSystemGroup(group)
+                && Number(group.id) !== 1
+                && Number(group.id) !== Number(editingId)
+                && normalizeGroupParentId(group.parent_id) === normalizedParentId
+            );
             return movableGroups.length + 1;
         }
 
-        function updateGroupSortPositionOptions(editingId = null, selectedPosition = null) {
+        function updateGroupSortPositionOptions(editingId = null, selectedPosition = null, parentId = null) {
             const select = document.getElementById('groupSortPosition');
             if (!select) {
                 return;
             }
 
-            const optionCount = getGroupSortPositionCount(editingId);
+            const optionCount = getGroupSortPositionCount(editingId, parentId);
             let html = '';
             for (let position = 1; position <= optionCount; position += 1) {
                 let label = `第 ${position} 位`;
@@ -176,8 +432,36 @@
                 groupDragState.sourceEl.style.pointerEvents = '';
             }
 
+            document.querySelectorAll('.group-item.drop-target, .group-item.drop-rejected').forEach(item => {
+                item.classList.remove('drop-target', 'drop-rejected');
+            });
+
             document.body.style.userSelect = '';
             groupDragState = createGroupDragState();
+        }
+
+        function getDragTargetItem(clientY) {
+            const container = document.getElementById('groupList');
+            const sourceEl = groupDragState.sourceEl;
+            if (!container || !sourceEl) {
+                return null;
+            }
+            return Array.from(container.querySelectorAll('.group-item.draggable'))
+                .filter(item => item !== sourceEl);
+        }
+
+        function findClosestGroupItem(clientY) {
+            const items = getDragTargetItem(clientY);
+            if (!items?.length) {
+                return null;
+            }
+            return items.find(item => {
+                const rect = item.getBoundingClientRect();
+                return clientY >= rect.top && clientY <= rect.bottom;
+            }) || items.find(item => {
+                const rect = item.getBoundingClientRect();
+                return clientY < rect.top + (rect.height / 2);
+            }) || items[items.length - 1];
         }
 
         function moveGroupPlaceholder(clientY) {
@@ -188,19 +472,70 @@
                 return;
             }
 
-            const movableItems = Array.from(container.querySelectorAll('.group-item.draggable'))
-                .filter(item => item !== sourceEl);
-
-            const nextItem = movableItems.find(item => {
-                const rect = item.getBoundingClientRect();
-                return clientY < rect.top + (rect.height / 2);
+            document.querySelectorAll('.group-item.drop-target, .group-item.drop-rejected').forEach(item => {
+                item.classList.remove('drop-target', 'drop-rejected');
             });
 
-            if (nextItem) {
-                container.insertBefore(placeholderEl, nextItem);
-            } else {
-                container.appendChild(placeholderEl);
+            const targetItem = findClosestGroupItem(clientY);
+            if (!targetItem) {
+                return;
             }
+
+            const targetGroupId = Number(targetItem.dataset.groupId);
+            const targetGroup = getGroupById(targetGroupId);
+            const rect = targetItem.getBoundingClientRect();
+
+            const relativeY = clientY - rect.top;
+            const height = rect.height;
+            const canNest = canMoveGroupToParent(groupDragState.groupId, targetGroupId);
+
+            let isNestZone = false;
+            let insertAfter = false;
+
+            if (canNest) {
+                if (relativeY >= height * 0.2 && relativeY <= height * 0.8) {
+                    isNestZone = true;
+                } else {
+                    insertAfter = relativeY > height * 0.5;
+                }
+            } else {
+                insertAfter = relativeY > height * 0.5;
+            }
+
+            if (isNestZone) {
+                targetItem.classList.add('drop-target');
+                placeholderEl.style.display = 'none';
+                groupDragState.targetMode = 'move';
+                groupDragState.targetGroupId = targetGroupId;
+                groupDragState.targetParentId = targetGroupId;
+                groupDragState.dropAllowed = true;
+                return;
+            }
+
+            const targetParentId = normalizeGroupParentId(targetGroup?.parent_id);
+            const sourceParentId = normalizeGroupParentId(getGroupById(groupDragState.groupId)?.parent_id);
+            if (sourceParentId !== targetParentId) {
+                targetItem.classList.add('drop-rejected');
+                placeholderEl.style.display = 'none';
+                groupDragState.targetMode = 'sort';
+                groupDragState.targetGroupId = targetGroupId;
+                groupDragState.targetParentId = targetParentId;
+                groupDragState.dropAllowed = false;
+                return;
+            }
+
+            placeholderEl.style.display = '';
+            if (insertAfter) {
+                targetItem.parentNode.insertBefore(placeholderEl, targetItem.nextSibling);
+            } else {
+                targetItem.parentNode.insertBefore(placeholderEl, targetItem);
+            }
+
+            groupDragState.targetMode = 'sort';
+            groupDragState.targetGroupId = targetGroupId;
+            groupDragState.targetParentId = targetParentId;
+            groupDragState.insertAfter = insertAfter;
+            groupDragState.dropAllowed = true;
         }
 
         function autoScrollGroupList(clientY) {
@@ -252,7 +587,7 @@
             if (event.button !== undefined && event.button !== 0) {
                 return;
             }
-            if (event.target.closest('.group-action-btn')) {
+            if (event.target.closest('.group-action-btn, .group-toggle')) {
                 return;
             }
 
@@ -303,29 +638,48 @@
         }
 
         async function finishGroupDrag() {
-            const container = document.getElementById('groupList');
-            const sourceEl = groupDragState.sourceEl;
-            const placeholderEl = groupDragState.placeholderEl;
-
-            if (!container || !sourceEl || !placeholderEl) {
+            if (!groupDragState.sourceEl) {
                 resetGroupDragState();
                 return;
             }
 
-            container.insertBefore(sourceEl, placeholderEl);
-
-            const newOrder = Array.from(container.querySelectorAll('.group-item.draggable'))
-                .map(item => parseInt(item.dataset.groupId));
-            const previousOrder = getMovableGroups().map(group => group.id);
+            const sourceGroupId = Number(groupDragState.groupId);
+            const targetMode = groupDragState.targetMode;
+            const targetGroupId = Number(groupDragState.targetGroupId);
+            const targetParentId = normalizeGroupParentId(groupDragState.targetParentId);
+            const insertAfter = !!groupDragState.insertAfter;
+            const dropAllowed = groupDragState.dropAllowed !== false;
 
             resetGroupDragState();
 
+            if (!dropAllowed) {
+                showToast(targetMode === 'move' ? '移动后层级深度将超过 3 级' : '只能在同父级内排序', 'error');
+                return;
+            }
+
+            if (targetMode === 'move') {
+                await persistGroupMove(sourceGroupId, targetGroupId);
+                return;
+            }
+
+            if (targetMode !== 'sort' || !targetGroupId) {
+                return;
+            }
+
+            const newOrder = getSiblingGroupIds(targetParentId, sourceGroupId);
+            const targetIndex = newOrder.indexOf(targetGroupId);
+            if (targetIndex === -1) {
+                return;
+            }
+            newOrder.splice(targetIndex + (insertAfter ? 1 : 0), 0, sourceGroupId);
+
+            const previousOrder = getSiblingGroupIds(targetParentId);
             if (JSON.stringify(newOrder) === JSON.stringify(previousOrder)) {
                 return;
             }
 
-            reorderGroupData(newOrder);
-            await persistGroupOrder(newOrder);
+            reorderGroupData(newOrder, targetParentId);
+            await persistGroupOrder(newOrder, targetParentId);
         }
 
         async function handleGlobalGroupPointerUp(event) {
@@ -342,13 +696,14 @@
             await finishGroupDrag();
         }
 
-        async function persistGroupOrder(groupIds) {
+        async function persistGroupOrder(groupIds, parentId = null) {
             try {
                 const response = await fetch('/api/groups/reorder', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        group_ids: groupIds
+                        group_ids: groupIds,
+                        parent_id: parentId
                     })
                 });
                 const data = await response.json();
@@ -366,6 +721,40 @@
             }
         }
 
+        async function persistGroupMove(groupId, parentId) {
+            const group = getGroupById(groupId);
+            if (!group) {
+                return;
+            }
+
+            try {
+                const response = await fetch(`/api/groups/${groupId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: group.name,
+                        description: group.description || '',
+                        color: group.color || '#1a1a1a',
+                        proxy_url: group.proxy_url || '',
+                        fallback_proxy_url_1: group.fallback_proxy_url_1 || '',
+                        fallback_proxy_url_2: group.fallback_proxy_url_2 || '',
+                        parent_id: parentId,
+                        sort_position: null
+                    })
+                });
+                const data = await response.json();
+                if (data.success) {
+                    showToast(data.message || '分组已移动', 'success');
+                } else {
+                    handleApiError(data, '移动分组失败');
+                }
+                await loadGroups();
+            } catch (error) {
+                showToast('移动分组失败', 'error');
+                await loadGroups();
+            }
+        }
+
         // 选择分组
         async function selectGroup(groupId) {
             if (Date.now() < suppressGroupClickUntil) {
@@ -375,20 +764,20 @@
             currentGroupId = groupId;
             localStorage.setItem('outlook_last_group_id', groupId);
 
-            // 清空搜索框
-            const searchInput = document.getElementById('globalSearch');
-            if (searchInput) {
-                searchInput.value = '';
-            }
-
             // 检查是否是临时邮箱分组
             const group = groups.find(g => g.id === groupId);
             isTempEmailGroup = group && group.name === '临时邮箱';
 
+            const expandedAncestors = expandAncestors(groupId);
+
             // 更新分组列表 UI
-            document.querySelectorAll('.group-item').forEach(item => {
-                item.classList.toggle('active', parseInt(item.dataset.groupId) === groupId);
-            });
+            if (expandedAncestors) {
+                renderGroupList(groups);
+            } else {
+                document.querySelectorAll('.group-item').forEach(item => {
+                    item.classList.toggle('active', parseInt(item.dataset.groupId) === groupId);
+                });
+            }
 
             // 更新邮箱面板标题
             if (group) {
@@ -420,7 +809,12 @@
             if (isTempEmailGroup) {
                 await loadTempEmails();
             } else {
-                await loadAccountsByGroup(groupId);
+                const searchQuery = getAccountSearchQuery();
+                if (searchQuery) {
+                    await searchAccounts(searchQuery);
+                } else {
+                    await loadAccountsByGroup(groupId);
+                }
             }
 
             if (shouldAdvanceToAccounts) {
@@ -430,17 +824,53 @@
         }
 
         // 更新账号面板头部动作按钮
+        function renderAccountSelectionModeButton() {
+            const activeClass = accountSelectionMode ? ' active' : '';
+            const title = accountSelectionMode ? '退出批量选择' : '批量选择';
+            return `
+                <button class="panel-action-btn account-selection-mode-btn${activeClass}" id="accountSelectionModeBtn"
+                        onclick="toggleAccountSelectionMode()" title="${title}" aria-pressed="${accountSelectionMode ? 'true' : 'false'}">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="2" y="2" width="12" height="12" rx="2"></rect>
+                        <path d="M5 8l2 2 4-4"></path>
+                    </svg>
+                </button>
+            `;
+        }
+
+        function renderAccountMinimalModeButton() {
+            const isMinimal = localStorage.getItem('outlook_account_list_minimal') === 'true';
+            const activeClass = isMinimal ? ' active' : '';
+            const title = isMinimal ? '切换详细展示' : '切换极简展示';
+            return `
+                <button class="panel-action-btn${activeClass}" id="accountMinimalBtn" onclick="toggleAccountMinimalMode()" title="${title}" aria-pressed="${isMinimal ? 'true' : 'false'}">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="2" y="2.5" width="12" height="2.5" rx="0.5"></rect>
+                        <rect x="2" y="6.75" width="12" height="2.5" rx="0.5"></rect>
+                        <rect x="2" y="11" width="12" height="2.5" rx="0.5"></rect>
+                    </svg>
+                </button>
+            `;
+        }
+
         function updateAccountPanelActions() {
             const actions = document.querySelector('.account-panel-header-actions');
             const searchInput = document.getElementById('globalSearch');
             if (!actions) return;
             if (isTempEmailGroup) {
                 actions.innerHTML = `
+                    ${renderAccountSelectionModeButton()}
                     <button class="panel-action-btn" onclick="showTagManagementModal()" title="管理标签">
-                        🏷️
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M7 1.5h6v6L6.5 14 2 9.5 7 1.5z"></path>
+                            <circle cx="9.5" cy="5" r="1.2" fill="currentColor"></circle>
+                        </svg>
                     </button>
+                    ${renderAccountMinimalModeButton()}
                     <button class="panel-action-btn panel-action-btn-accent" onclick="generateTempEmail()" title="生成临时邮箱">
-                        ⚡
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="9 1 2 9 8 9 7 15 14 7 8 7 9 1"></polygon>
+                        </svg>
                     </button>
                     <button class="panel-action-btn panel-action-btn-primary" onclick="showAddAccountModal()" title="导入邮箱账号">
                         <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
@@ -453,6 +883,7 @@
                 document.getElementById('tempEmailProviderFilter').style.display = 'flex';
                 document.querySelector('.sort-control').style.display = 'none';
                 document.getElementById('accountPageSizeContainer').style.display = 'none';
+                syncAccountSearchScopeVisibility();
                 updateTagFilter();
                 // 同步筛选按钮样式
                 const currentFilter = localStorage.getItem('outlook_temp_email_filter') || 'all';
@@ -464,11 +895,19 @@
                 }
             } else {
                 actions.innerHTML = `
+                    ${renderAccountSelectionModeButton()}
                     <button class="panel-action-btn" onclick="showTagManagementModal()" title="管理标签">
-                        🏷️
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M7 1.5h6v6L6.5 14 2 9.5 7 1.5z"></path>
+                            <circle cx="9.5" cy="5" r="1.2" fill="currentColor"></circle>
+                        </svg>
                     </button>
+                    ${renderAccountMinimalModeButton()}
                     <button class="panel-action-btn panel-action-btn-accent" onclick="showGetRefreshTokenModal()" title="授权并保存 Outlook 账号">
-                        🔑
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="5.5" cy="10.5" r="3.5"></circle>
+                            <path d="M8 8l5-5M13 3h2v2M11 5h2v2"></path>
+                        </svg>
                     </button>
                     <button class="panel-action-btn panel-action-btn-primary" onclick="showAddAccountModal()" title="导入邮箱账号">
                         <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
@@ -481,10 +920,12 @@
                 document.getElementById('tempEmailProviderFilter').style.display = 'none';
                 document.querySelector('.sort-control').style.display = 'flex';
                 document.getElementById('accountPageSizeContainer').style.display = 'flex';
+                syncAccountSearchScopeVisibility();
                 syncAccountPageSizeSelect();
+                syncAccountSortButtons();
                 updateTagFilter();
                 if (searchInput) {
-                    searchInput.placeholder = '搜索邮箱地址、别名、备注或标签...';
+                    searchInput.placeholder = '邮箱|别名|备注|标签';
                 }
             }
         }
@@ -525,6 +966,32 @@
             return filters.tagIds.length > 0 || filters.includeUntagged;
         }
 
+        function loadAccountTagFilterPreference() {
+            try {
+                const storedValue = localStorage.getItem(ACCOUNT_TAG_FILTER_STORAGE_KEY);
+                const values = storedValue ? JSON.parse(storedValue) : [];
+                if (!Array.isArray(values)) {
+                    return new Set();
+                }
+                return new Set(
+                    values
+                        .map(value => normalizeTagFilterSelectionValue(value))
+                        .filter(value => value !== null)
+                );
+            } catch (error) {
+                return new Set();
+            }
+        }
+
+        function saveAccountTagFilterPreference() {
+            const values = Array.from(selectedTagFilters || [])
+                .map(value => normalizeTagFilterSelectionValue(value))
+                .filter(value => value !== null);
+            localStorage.setItem(ACCOUNT_TAG_FILTER_STORAGE_KEY, JSON.stringify(Array.from(new Set(values))));
+        }
+
+        selectedTagFilters = loadAccountTagFilterPreference();
+
         function normalizeAccountPageSize(value) {
             const parsed = parseInt(value, 10);
             if (!Number.isFinite(parsed)) {
@@ -556,6 +1023,87 @@
                 localStorage.getItem('outlook_account_page_size') || ACCOUNT_LIST_DEFAULT_PAGE_SIZE
             );
             syncAccountPageSizeSelect();
+        }
+
+        function getAccountSearchScope() {
+            const select = document.getElementById('accountSearchScopeSelect');
+            return select?.value === 'group' ? 'group' : 'all';
+        }
+
+        function getAccountSearchScopeKey() {
+            return getAccountSearchScope() === 'group' && currentGroupId
+                ? `group:${currentGroupId}`
+                : 'all';
+        }
+
+        function getAccountSearchQuery() {
+            return (document.getElementById('globalSearch')?.value || '').trim();
+        }
+
+        function saveAccountSearchQueryPreference(value) {
+            const query = String(value || '');
+            if (query.trim()) {
+                localStorage.setItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY, query);
+            } else {
+                localStorage.removeItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
+            }
+        }
+
+        function initAccountSearchInput() {
+            const input = document.getElementById('globalSearch');
+            if (!input) {
+                return;
+            }
+            const savedQuery = localStorage.getItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
+            if (savedQuery !== null) {
+                input.value = savedQuery;
+            }
+        }
+
+        function setAccountSearchScope(value, persist = true) {
+            const normalizedScope = value === 'all' ? 'all' : 'group';
+            const select = document.getElementById('accountSearchScopeSelect');
+            if (select) {
+                select.value = normalizedScope;
+            }
+            if (persist) {
+                localStorage.setItem('outlook_account_search_scope', normalizedScope);
+            }
+            return normalizedScope;
+        }
+
+        function initAccountSearchScopeSelect() {
+            const select = document.getElementById('accountSearchScopeSelect');
+            if (!select) {
+                return;
+            }
+            const savedScope = localStorage.getItem('outlook_account_search_scope');
+            select.value = savedScope === 'all' ? 'all' : 'group';
+        }
+
+        function syncAccountSearchScopeVisibility() {
+            const container = document.querySelector('.search-container');
+            const wrap = document.getElementById('accountSearchScopeWrap');
+            const select = document.getElementById('accountSearchScopeSelect');
+            const hidden = !!isTempEmailGroup;
+
+            if (container) {
+                container.classList.toggle('search-container--single', hidden);
+            }
+            if (wrap) {
+                wrap.hidden = hidden;
+            }
+            if (select) {
+                select.disabled = hidden;
+            }
+        }
+
+        function handleAccountSearchScopeChange(value) {
+            setAccountSearchScope(value);
+            const searchQuery = getAccountSearchQuery();
+            if (searchQuery && !isTempEmailGroup) {
+                searchAccounts(searchQuery, true);
+            }
         }
 
         function handleAccountPageSizeChange(value) {
@@ -747,14 +1295,16 @@
                 : '';
         }
 
-        function renderAccountTagSummary(tags) {
+        function renderAccountTagSummary(tags, accountId) {
             const safeTags = Array.isArray(tags) ? tags : [];
             const visibleTags = safeTags.slice(0, 2);
             const hiddenCount = Math.max(0, safeTags.length - visibleTags.length);
+            const canRemoveTags = Number.isFinite(Number(accountId)) && Number(accountId) > 0;
 
             let html = visibleTags.map(tag => `
                 <span class="account-status-pill tag" style="--pill-accent: ${tag.color}">
                     ${escapeHtml(tag.name)}
+                    ${canRemoveTags ? `<span class="tag-delete-btn" onclick="handleRemoveAccountTag(event, ${Number(accountId)}, ${Number(tag.id)}, '${escapeHtml(tag.name)}')">&times;</span>` : ''}
                 </span>
             `).join('');
 
@@ -763,6 +1313,41 @@
             }
 
             return html;
+        }
+
+        async function handleRemoveAccountTag(event, accountId, tagId, tagName) {
+            if (event) {
+                event.stopPropagation();
+                event.preventDefault();
+            }
+            if (!(await showConfirmModal(`确定要从该邮箱移除标签 "${tagName}" 吗？`, { title: '移除标签', confirmText: '确认移除', danger: true }))) {
+                return;
+            }
+            try {
+                const response = await fetch('/api/accounts/tags', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        account_ids: [accountId],
+                        tag_id: tagId,
+                        action: 'remove'
+                    })
+                });
+                const data = await response.json();
+                if (data.success) {
+                    showToast('标签已成功移除', 'success');
+                    if (typeof invalidateAccountCaches === 'function') {
+                        invalidateAccountCaches();
+                    }
+                    if (typeof refreshVisibleAccountList === 'function') {
+                        refreshVisibleAccountList(true);
+                    }
+                } else {
+                    handleApiError(data, '移除标签失败');
+                }
+            } catch (error) {
+                showToast('移除标签失败: ' + error.message, 'error');
+            }
         }
 
         function renderAccountAliasSummary(aliases) {
@@ -804,6 +1389,10 @@
             if (isAccountRowInteractiveTarget(event?.target)) {
                 return;
             }
+            if (accountSelectionMode || event?.shiftKey) {
+                handleAccountRowSelectionClick(event);
+                return;
+            }
             if (isTemp) {
                 selectTempEmail(email);
             } else {
@@ -815,6 +1404,7 @@
         function renderAccountList(accounts) {
             const container = document.getElementById('accountList');
             const isSearchMode = !!(document.getElementById('globalSearch')?.value || '').trim();
+            const showSearchGroupInfo = isSearchMode && getAccountSearchScope() === 'all';
             const normalizedGroupId = Number(currentGroupId);
             const refreshAction = Number.isFinite(normalizedGroupId) && normalizedGroupId > 0
                 ? `loadAccountsByGroup(${normalizedGroupId}, true)`
@@ -837,13 +1427,14 @@
             );
             container.innerHTML = accounts.map(acc => `
                 <div class="account-item ${currentAccount === acc.email ? 'active' : ''} ${acc.status === 'inactive' ? 'inactive' : ''}"
+                     data-account-id="${acc.id}"
                      onclick="handleAccountItemClick(event, '${escapeJs(acc.email)}')">
                     <input type="checkbox" class="account-select-checkbox" value="${acc.id}" 
                            data-account-email="${escapeHtml(acc.email)}"
                            data-account-type="${escapeHtml(acc.account_type || 'outlook')}"
                            data-refreshable="${acc.account_type !== 'imap' ? 'true' : 'false'}"
                            data-forward-enabled="${acc.forward_enabled ? 'true' : 'false'}"
-                           onclick="event.stopPropagation(); updateBatchActionBar()">
+                           onclick="handleAccountSelectionCheckboxClick(event)">
                     <div class="account-body">
                         <div class="account-title-row">
                             <div class="account-email-wrap">
@@ -861,16 +1452,17 @@
                             ${acc.status === 'inactive' ? '<span class="account-status-pill muted">已停用</span>' : ''}
                             ${acc.last_refresh_status === 'failed' ? '<span class="account-status-pill danger">刷新失败</span>' : ''}
                         </div>
-                        ${renderAccountGroupSummary(acc, isSearchMode)}
+                        ${renderAccountGroupSummary(acc, showSearchGroupInfo)}
                         ${renderAccountAliasSummary(acc.aliases)}
                         ${acc.remark && acc.remark.trim() ? `<div class="account-remark" title="${escapeHtml(acc.remark)}">${escapeHtml(acc.remark)}</div>` : ''}
-                        ${(acc.tags || []).length ? `<div class="account-tags">${renderAccountTagSummary(acc.tags)}</div>` : ''}
+                        ${(acc.tags || []).length ? `<div class="account-tags">${renderAccountTagSummary(acc.tags, acc.id)}</div>` : ''}
                         ${renderAccountFooter(acc)}
                     </div>
                     <div class="account-menu-wrap">
                         <button class="account-menu-trigger" type="button" data-account-menu-toggle="true" title="更多操作">⋯</button>
                         <div class="account-menu-panel">
                             <button class="account-action-btn" type="button" data-account-action="copy" data-account-email="${escapeHtml(acc.email)}">复制邮箱</button>
+                            <button class="account-action-btn" type="button" data-account-action="share" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">分享邮箱</button>
                             <button class="account-action-btn" type="button" data-account-action="forwardingLogs" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">转发日志</button>
                             <button class="account-action-btn" type="button" data-account-action="toggleStatus" data-account-id="${acc.id}" data-account-status="${escapeHtml(acc.status || 'active')}">${acc.status === 'inactive' ? '启用账号' : '停用账号'}</button>
                             <button class="account-action-btn" type="button" data-account-action="edit" data-account-id="${acc.id}">编辑账号</button>
@@ -889,13 +1481,72 @@
         }
 
         // 排序相关变量
+        const ACCOUNT_SORT_DEFAULT_BY = 'sort_order';
         const ACCOUNT_SORT_DEFAULT_ORDERS = {
             sort_order: 'asc',
             created_at: 'desc',
             email: 'asc'
         };
-        let currentSortBy = 'sort_order';
-        let currentSortOrder = ACCOUNT_SORT_DEFAULT_ORDERS[currentSortBy];
+
+        function normalizeAccountSortBy(value) {
+            const candidate = String(value || '').trim();
+            return Object.prototype.hasOwnProperty.call(ACCOUNT_SORT_DEFAULT_ORDERS, candidate)
+                ? candidate
+                : ACCOUNT_SORT_DEFAULT_BY;
+        }
+
+        function normalizeAccountSortOrder(value, sortBy = ACCOUNT_SORT_DEFAULT_BY) {
+            if (value === 'asc' || value === 'desc') {
+                return value;
+            }
+            return ACCOUNT_SORT_DEFAULT_ORDERS[normalizeAccountSortBy(sortBy)] || 'asc';
+        }
+
+        function loadAccountSortPreference() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY) || '{}');
+                const by = normalizeAccountSortBy(saved?.by);
+                return {
+                    by,
+                    order: normalizeAccountSortOrder(saved?.order, by)
+                };
+            } catch (error) {
+                return {
+                    by: ACCOUNT_SORT_DEFAULT_BY,
+                    order: ACCOUNT_SORT_DEFAULT_ORDERS[ACCOUNT_SORT_DEFAULT_BY]
+                };
+            }
+        }
+
+        function saveAccountSortPreference() {
+            currentSortBy = normalizeAccountSortBy(currentSortBy);
+            currentSortOrder = normalizeAccountSortOrder(currentSortOrder, currentSortBy);
+            localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({
+                by: currentSortBy,
+                order: currentSortOrder
+            }));
+        }
+
+        function syncAccountSortButtons() {
+            document.querySelectorAll('.sort-btn').forEach(btn => {
+                btn.classList.remove('active');
+                btn.style.backgroundColor = '#ffffff';
+                btn.style.color = '#666';
+                btn.style.borderColor = '#e5e5e5';
+            });
+
+            const activeBtn = document.querySelector(`[data-sort="${currentSortBy}"]`);
+            if (activeBtn) {
+                activeBtn.classList.add('active');
+                activeBtn.style.backgroundColor = '#1a1a1a';
+                activeBtn.style.color = '#ffffff';
+                activeBtn.style.borderColor = '#1a1a1a';
+            }
+        }
+
+        const savedAccountSort = loadAccountSortPreference();
+        let currentSortBy = savedAccountSort.by;
+        let currentSortOrder = savedAccountSort.order;
         let suppressGroupClickUntil = 0;
         function createGroupDragState() {
             return {
@@ -904,6 +1555,11 @@
                 pointerType: 'mouse',
                 sourceEl: null,
                 placeholderEl: null,
+                targetMode: null,
+                targetGroupId: null,
+                targetParentId: null,
+                insertAfter: false,
+                dropAllowed: true,
                 pressTimer: null,
                 isDragging: false,
                 startX: 0,
@@ -924,7 +1580,7 @@
                 footerParts.push(`<span class="account-created-at" title="${escapeHtml(acc.created_at || '')}">${escapeHtml(formatAbsoluteDateTime(acc.created_at))}</span>`);
             }
             if (acc.last_refresh_status === 'failed') {
-                footerParts.push('<button class="account-error-btn" onclick="event.stopPropagation(); showRefreshError(' + acc.id + ', \'' + escapeJs(acc.last_refresh_error || '未知错误') + '\', \'' + escapeJs(acc.email) + '\')">查看错误</button>');
+                footerParts.push('<button class="account-error-btn" onclick="event.stopPropagation(); showRefreshError(' + acc.id + ', \'' + escapeJs(acc.last_refresh_error || '未知错误') + '\', \'' + escapeJs(acc.email) + '\', \'' + escapeJs(acc.account_type || 'outlook') + '\')">查看错误</button>');
             }
             if (!footerParts.length) {
                 return '';
@@ -958,6 +1614,7 @@
 
         // 排序账号列表
         function sortAccounts(sortBy) {
+            sortBy = normalizeAccountSortBy(sortBy);
             // 如果点击同一个排序按钮，切换排序顺序
             if (currentSortBy === sortBy) {
                 currentSortOrder = currentSortOrder === 'asc' ? 'desc' : 'asc';
@@ -966,21 +1623,8 @@
                 currentSortOrder = ACCOUNT_SORT_DEFAULT_ORDERS[sortBy] || 'asc';
             }
 
-            // 更新按钮状态
-            document.querySelectorAll('.sort-btn').forEach(btn => {
-                btn.classList.remove('active');
-                btn.style.backgroundColor = '#ffffff';
-                btn.style.color = '#666';
-                btn.style.borderColor = '#e5e5e5';
-            });
-
-            const activeBtn = document.querySelector(`[data-sort="${sortBy}"]`);
-            if (activeBtn) {
-                activeBtn.classList.add('active');
-                activeBtn.style.backgroundColor = '#1a1a1a';
-                activeBtn.style.color = '#ffffff';
-                activeBtn.style.borderColor = '#1a1a1a';
-            }
+            saveAccountSortPreference();
+            syncAccountSortButtons();
 
             invalidateAccountCaches();
             if (isTempEmailGroup) {
@@ -1001,7 +1645,13 @@
             const searchQuery = (document.getElementById('globalSearch')?.value || '').trim();
             if (searchQuery) {
                 const total = Number(accountPaginationState.total) || filteredAccounts.length;
-                updateCurrentGroupHeader(null, `搜索结果 (${filteredAccounts.length}/${total})`);
+                if (getAccountSearchScope() === 'group') {
+                    const currentGroup = groups.find(group => group.id === currentGroupId);
+                    const groupName = currentGroup ? normalizeGroupName(currentGroup.name) : '当前分组';
+                    updateCurrentGroupHeader(currentGroup || null, `${groupName} 搜索 (${filteredAccounts.length}/${total})`);
+                } else {
+                    updateCurrentGroupHeader(null, `搜索结果 (${filteredAccounts.length}/${total})`);
+                }
             } else {
                 const currentGroup = groups.find(group => group.id === currentGroupId);
                 if (currentGroup && Number(accountPaginationState.total) > 0) {
@@ -1070,22 +1720,42 @@
             }
         }
 
+        function getAccountSearchTerms(query) {
+            const normalizedQuery = String(query || '').trim().toLowerCase();
+            if (!normalizedQuery) {
+                return [];
+            }
+
+            const splitTerms = normalizedQuery.split(/\s+/).filter(Boolean);
+            return Array.from(new Set(splitTerms));
+        }
+
+        function matchesAccountSearchTerms(fields, query) {
+            const terms = getAccountSearchTerms(query);
+            if (!terms.length) {
+                return true;
+            }
+
+            const normalizedFields = fields.map(value => String(value || '').toLowerCase());
+            return terms.some(term => normalizedFields.some(value => value.includes(term)));
+        }
+
         // 应用筛选和排序
         function applyFiltersAndSort(accounts) {
             let result = [...accounts];
 
-            const searchQuery = (document.getElementById('globalSearch')?.value || '').trim().toLowerCase();
+            const searchQuery = (document.getElementById('globalSearch')?.value || '').trim();
 
             if (searchQuery) {
                 result = result.filter(acc => {
-                    const aliasText = Array.isArray(acc.aliases) ? acc.aliases.join('\n').toLowerCase() : '';
-                    const tagText = Array.isArray(acc.tags) ? acc.tags.map(tag => String(tag.name || '')).join('\n').toLowerCase() : '';
-                    const remarkText = String(acc.remark || '').toLowerCase();
-                    const emailText = String(acc.email || '').toLowerCase();
-                    return emailText.includes(searchQuery)
-                        || aliasText.includes(searchQuery)
-                        || remarkText.includes(searchQuery)
-                        || tagText.includes(searchQuery);
+                    const aliasText = Array.isArray(acc.aliases) ? acc.aliases.join('\n') : '';
+                    const tagText = Array.isArray(acc.tags) ? acc.tags.map(tag => String(tag.name || '')).join('\n') : '';
+                    return matchesAccountSearchTerms([
+                        acc.email,
+                        aliasText,
+                        acc.remark,
+                        tagText
+                    ], searchQuery);
                 });
             }
 
@@ -1135,13 +1805,16 @@
 
         // Tag Filter Change Handler
         function handleTagFilterChange() {
-            const selected = document.querySelectorAll('.tag-filter-checkbox:checked');
+            const dropdown = document.getElementById('tagFilterDropdown');
+            const selected = dropdown ? dropdown.querySelectorAll('.tag-filter-checkbox:checked') : document.querySelectorAll('.tag-filter-checkbox:checked');
             selectedTagFilters = new Set(
                 Array.from(selected)
                     .map(cb => normalizeTagFilterSelectionValue(cb.value))
                     .filter(value => value !== null)
             );
-            document.querySelectorAll('.tag-filter-option').forEach(option => {
+            saveAccountTagFilterPreference();
+            const optionScope = dropdown || document;
+            optionScope.querySelectorAll('.tag-filter-option').forEach(option => {
                 const checkbox = option.querySelector('.tag-filter-checkbox');
                 option.classList.toggle('is-checked', !!checkbox?.checked);
             });
@@ -1174,6 +1847,9 @@
         // 全局搜索函数
         async function searchAccounts(query, forceRefresh = false, append = false) {
             const container = document.getElementById('accountList');
+            if (!append) {
+                saveAccountSearchQueryPreference(query);
+            }
 
             if (!query.trim()) {
                 const currentGroup = groups.find(group => group.id === currentGroupId);
@@ -1191,6 +1867,16 @@
                     loadTempEmails();
                 } else {
                     loadAccountsByGroup(currentGroupId, forceRefresh);
+                }
+                return;
+            }
+
+            if (getAccountSearchTerms(query).length > ACCOUNT_SEARCH_MAX_TERMS) {
+                const message = '搜索关键词最多支持 200 个';
+                if (append) {
+                    showToast(message, 'warning');
+                } else {
+                    container.innerHTML = `<div class="empty-state"><div class="empty-state-text">${escapeHtml(message)}</div></div>`;
                 }
                 return;
             }
@@ -1215,6 +1901,9 @@
                 q: query,
                 offset: String(offset)
             }));
+            if (getAccountSearchScope() === 'group' && currentGroupId) {
+                params.set('group_id', String(currentGroupId));
+            }
             const requestId = ++accountListRequestSeq;
 
             try {
@@ -1228,10 +1917,11 @@
                     const nextAccounts = append
                         ? currentAccountListSource.concat(data.accounts || [])
                         : (data.accounts || []);
-                    updateAccountPaginationState('search', query, data, nextAccounts.length);
+                    updateAccountPaginationState('search', `${getAccountSearchScopeKey()}:${query}`, data, nextAccounts.length);
                     renderFilteredAccountList(nextAccounts);
                 } else {
-                    container.innerHTML = '<div class="empty-state"><div class="empty-state-text">搜索失败</div></div>';
+                    const message = data.error || '搜索失败';
+                    container.innerHTML = `<div class="empty-state"><div class="empty-state-text">${escapeHtml(message)}</div></div>`;
                 }
             } catch (error) {
                 console.error('搜索失败:', error);
@@ -1254,14 +1944,10 @@
                 const select = document.getElementById(selectId);
                 if (select) {
                     const currentValue = select.value;
-                    // editGroupSelect 和 tokenSaveGroupSelect 过滤掉临时邮箱分组
-                    const filteredGroups = (selectId === 'editGroupSelect' || selectId === 'tokenSaveGroupSelect')
-                        ? groups.filter(g => g.name !== '临时邮箱')
-                        : groups;
+                    const includeTemp = !(selectId === 'editGroupSelect' || selectId === 'tokenSaveGroupSelect');
+                    const filteredGroups = includeTemp ? groups : groups.filter(g => !isSystemGroup(g));
 
-                    select.innerHTML = filteredGroups.map(g =>
-                        `<option value="${g.id}">${escapeHtml(normalizeGroupName(g.name))}</option>`
-                    ).join('');
+                    select.innerHTML = renderGroupOptions({ includeTemp });
                     // 恢复之前的选择
                     if (currentValue && filteredGroups.find(g => g.id === parseInt(currentValue))) {
                         select.value = currentValue;
@@ -1285,6 +1971,40 @@
                     updateImportHint();
                 };
             }
+        }
+
+        function getAvailableParentGroups(editingId = null) {
+            const editingGroupIdValue = editingId === null ? null : Number(editingId);
+            const excludedIds = editingGroupIdValue
+                ? new Set([editingGroupIdValue, ...getGroupDescendantIds(editingGroupIdValue)])
+                : new Set();
+            return flattenGroupTree(groupTree).filter(group =>
+                !isSystemGroup(group)
+                && normalizeGroupLevel(group) < 3
+                && !excludedIds.has(Number(group.id))
+            );
+        }
+
+        function updateParentGroupSelect(selectedParentId = null, editingId = null) {
+            const select = document.getElementById('groupParentSelect');
+            if (!select) {
+                return;
+            }
+
+            const normalizedSelectedParentId = normalizeGroupParentId(selectedParentId);
+            const options = ['<option value="">无（一级分组）</option>'];
+            getAvailableParentGroups(editingId).forEach(group => {
+                options.push(`<option value="${group.id}">${escapeHtml(getGroupOptionLabel(group))}</option>`);
+            });
+            select.innerHTML = options.join('');
+            select.value = normalizedSelectedParentId && getAvailableParentGroups(editingId).some(group => Number(group.id) === normalizedSelectedParentId)
+                ? String(normalizedSelectedParentId)
+                : '';
+        }
+
+        function handleGroupParentChange() {
+            const parentId = normalizeGroupParentId(document.getElementById('groupParentSelect')?.value);
+            updateGroupSortPositionOptions(editingGroupId, null, parentId);
         }
 
         // 显示添加分组模态框
@@ -1428,12 +2148,14 @@
             const refreshTokenGroup = document.getElementById('editRefreshToken')?.closest('.form-group');
             const imapFields = document.getElementById('editImapFields');
             const customImapFields = document.getElementById('editCustomImapFields');
+            const reauthorizeGroup = document.getElementById('editReauthorizeGroup');
 
             if (passwordGroup) passwordGroup.style.display = isOutlook ? '' : 'none';
             if (clientIdGroup) clientIdGroup.style.display = isOutlook ? '' : 'none';
             if (refreshTokenGroup) refreshTokenGroup.style.display = isOutlook ? '' : 'none';
             if (imapFields) imapFields.style.display = isOutlook ? 'none' : '';
             if (customImapFields) customImapFields.style.display = provider === 'custom' ? '' : 'none';
+            if (reauthorizeGroup) reauthorizeGroup.style.display = isOutlook ? '' : 'none';
         }
 
         function updateImportHint() {
@@ -1441,21 +2163,43 @@
             const inputEl = document.getElementById('accountInput');
             const channelGroup = document.getElementById('importChannelGroup');
             const channelSelect = document.getElementById('importChannelSelect');
+            const cloudflareChannelGroup = document.getElementById('importCloudflareChannelGroup');
+            const cloudflareModeGroup = document.getElementById('importCloudflareModeGroup');
+            const cloudflareModeSelect = document.getElementById('importCloudflareImportMode');
             const providerGroup = document.getElementById('importProviderGroup');
             const providerSelect = document.getElementById('importProviderSelect');
             const exampleEl = document.getElementById('importFormatExample');
+            const importSource = document.querySelector('#addAccountModal .import-account-source');
             const customImapSettings = document.getElementById('customImapSettings');
             const customHost = document.getElementById('importImapHost');
             const customPort = document.getElementById('importImapPort');
+            const accountDefaultFields = document.querySelectorAll('#addAccountModal .import-account-default-field');
             if (!hintEl || !inputEl) return;
 
             const isTempGroup = isTempImportGroup();
             if (channelGroup) channelGroup.style.display = isTempGroup ? '' : 'none';
             if (providerGroup) providerGroup.style.display = isTempGroup ? 'none' : '';
+            if (!isTempGroup) {
+                if (cloudflareChannelGroup) cloudflareChannelGroup.style.display = 'none';
+                if (cloudflareModeGroup) cloudflareModeGroup.style.display = 'none';
+                if (importSource) importSource.style.display = '';
+            }
+            accountDefaultFields.forEach(field => {
+                const isTagField = !!field.querySelector('#importTagFilterDropdown');
+                field.style.display = isTempGroup ? (isTagField ? '' : 'none') : '';
+            });
 
             if (isTempGroup) {
                 if (customImapSettings) customImapSettings.style.display = 'none';
                 const channel = channelSelect ? channelSelect.value : 'gptmail';
+                const isCloudflare = channel === 'cloudflare';
+                const cloudflareMode = cloudflareModeSelect ? cloudflareModeSelect.value : 'auto';
+                if (cloudflareChannelGroup) cloudflareChannelGroup.style.display = isCloudflare ? '' : 'none';
+                if (cloudflareModeGroup) cloudflareModeGroup.style.display = isCloudflare ? '' : 'none';
+                if (importSource) importSource.style.display = isCloudflare && cloudflareMode === 'auto' ? 'none' : '';
+                if (isCloudflare && typeof loadCloudflareChannelsForImport === 'function') {
+                    loadCloudflareChannelsForImport();
+                }
                 if (channel === 'duckmail') {
                     hintEl.textContent = '格式：邮箱----密码，每行一个。';
                     inputEl.placeholder = '邮箱----密码';
@@ -1466,11 +2210,20 @@
                     return;
                 }
                 if (channel === 'cloudflare') {
-                    hintEl.textContent = '格式：邮箱----JWT，每行一个。';
-                    inputEl.placeholder = '邮箱----JWT';
+                    if (cloudflareMode === 'auto') {
+                        hintEl.textContent = '自动从所选 Cloudflare 渠道拉取邮箱地址并导入，不拉取 JWT。';
+                        inputEl.placeholder = '';
+                        if (exampleEl) {
+                            exampleEl.style.display = 'none';
+                            exampleEl.textContent = '';
+                        }
+                        return;
+                    }
+                    hintEl.textContent = '格式：每行一个邮箱地址。手动导入不再支持 邮箱----JWT。';
+                    inputEl.placeholder = 'user@example.com\nuser2@example.com';
                     if (exampleEl) {
                         exampleEl.style.display = '';
-                        exampleEl.textContent = '示例：\nuser@example.com----eyJhbGciOi...';
+                        exampleEl.textContent = '示例：\nuser@example.com\nuser2@example.com';
                     }
                     return;
                 }
@@ -1521,7 +2274,12 @@
             document.getElementById('groupModalTitle').textContent = '添加分组';
             document.getElementById('groupName').value = '';
             document.getElementById('groupDescription').value = '';
-            updateGroupSortPositionOptions();
+            const currentGroup = getGroupById(currentGroupId);
+            const defaultParentId = currentGroup && !isSystemGroup(currentGroup) && normalizeGroupLevel(currentGroup) < 3
+                ? currentGroup.id
+                : null;
+            updateParentGroupSelect(defaultParentId, null);
+            updateGroupSortPositionOptions(null, null, defaultParentId);
             selectedColor = '#1a1a1a';
             document.querySelectorAll('.color-option').forEach(o => {
                 o.classList.toggle('selected', o.dataset.color === selectedColor);
@@ -1550,7 +2308,8 @@
                     document.getElementById('groupModalTitle').textContent = '编辑分组';
                     document.getElementById('groupName').value = data.group.name;
                     document.getElementById('groupDescription').value = data.group.description || '';
-                    updateGroupSortPositionOptions(groupId, data.group.sort_position);
+                    updateParentGroupSelect(data.group.parent_id, groupId);
+                    updateGroupSortPositionOptions(groupId, data.group.sort_position, data.group.parent_id);
                     selectedColor = data.group.color || '#1a1a1a';
 
                     // 检查是否是预设颜色
@@ -1584,7 +2343,9 @@
         async function saveGroup() {
             const name = document.getElementById('groupName').value.trim();
             const description = document.getElementById('groupDescription').value.trim();
-            const sortPosition = parseInt(document.getElementById('groupSortPosition').value);
+            const sortPositionRaw = document.getElementById('groupSortPosition').value;
+            const sortPosition = sortPositionRaw ? parseInt(sortPositionRaw, 10) : null;
+            const parentId = normalizeGroupParentId(document.getElementById('groupParentSelect')?.value);
 
             if (!name) {
                 showToast('请输入分组名称', 'error');
@@ -1605,7 +2366,8 @@
                         proxy_url: document.getElementById('groupProxyUrl').value.trim(),
                         fallback_proxy_url_1: document.getElementById('groupFallbackProxyUrl1').value.trim(),
                         fallback_proxy_url_2: document.getElementById('groupFallbackProxyUrl2').value.trim(),
-                        sort_position: sortPosition
+                        sort_position: sortPosition,
+                        parent_id: parentId
                     })
                 });
 
@@ -1625,7 +2387,11 @@
 
         // 删除分组
         async function deleteGroup(groupId) {
-            if (!(await showConfirmModal('确定要删除该分组吗？分组下的邮箱将移至默认分组。', { title: '删除分组', confirmText: '确认删除' }))) {
+            const childCount = getGroupDescendantIds(groupId).length;
+            const message = childCount > 0
+                ? `该分组下有 ${childCount} 个子分组，删除后子分组将一并删除，所有邮箱将移至默认分组`
+                : '确定要删除该分组吗？分组下的邮箱将移至默认分组。';
+            if (!(await showConfirmModal(message, { title: '删除分组', confirmText: '确认删除' }))) {
                 return;
             }
 

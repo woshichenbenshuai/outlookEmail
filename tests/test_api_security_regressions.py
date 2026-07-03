@@ -42,33 +42,10 @@ class ApiSecurityRegressionTests(unittest.TestCase):
         self.assertFalse(payload['success'])
         self.assertIn('API Key', payload.get('error', ''))
 
-    def test_internal_emails_rejects_non_integer_top(self):
-        with web_outlook_app.app.app_context():
-            created = web_outlook_app.add_account(
-                'user@example.com', 'password123', 'client-id', 'refresh-token', 1
-            )
-            self.assertTrue(created)
-
-        self._login()
-        response = self.client.get('/api/emails/user@example.com?top=abc')
-        self.assertEqual(response.status_code, 400)
-        payload = response.get_json()
-        self.assertFalse(payload['success'])
-        self.assertIn('top', payload.get('error', ''))
-
-    def test_external_emails_rejects_non_integer_top(self):
-        with web_outlook_app.app.app_context():
-            saved = web_outlook_app.set_setting('external_api_key', 'test-key')
-            self.assertTrue(saved)
-
-        response = self.client.get(
-            '/api/external/emails?email=user@example.com&top=abc',
-            headers={'X-API-Key': 'test-key'},
-        )
-        self.assertEqual(response.status_code, 400)
-        payload = response.get_json()
-        self.assertFalse(payload['success'])
-        self.assertIn('top', payload.get('error', ''))
+    def test_pagination_inputs_are_safely_normalized(self):
+        self.assertEqual(web_outlook_app.parse_non_negative_int('abc', 20, 50), 20)
+        self.assertEqual(web_outlook_app.parse_non_negative_int('-3', 20, 50), 0)
+        self.assertEqual(web_outlook_app.parse_non_negative_int('999', 20, 50), 50)
 
     def test_settings_hides_login_password_hash(self):
         with web_outlook_app.app.app_context():

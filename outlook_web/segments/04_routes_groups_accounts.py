@@ -33,10 +33,8 @@ def login():
             password = str(data.get('password', '') or '')
 
             stored_username = get_login_username()
-            stored_password = get_login_password()
-
             username_ok = secrets.compare_digest(username, stored_username)
-            password_ok = verify_password(password, stored_password)
+            password_ok = verify_login_password(password)
             if username_ok and password_ok:
                 # 登录成功，重置失败记录
                 reset_login_attempts(client_ip)
@@ -65,6 +63,85 @@ def logout():
     return redirect(url_for('login'))
 
 
+extension_login_tokens = {}
+EXTENSION_LOGIN_TOKEN_TTL_SECONDS = 60
+
+
+def prune_extension_login_tokens():
+    now = time.time()
+    expired_tokens = [
+        token for token, payload in extension_login_tokens.items()
+        if float(payload.get('expires_at', 0)) <= now
+    ]
+    for token in expired_tokens:
+        extension_login_tokens.pop(token, None)
+
+
+def normalize_extension_next_path(next_path: str) -> str:
+    value = str(next_path or '').strip()
+    if not value or not value.startswith('/') or value.startswith('//'):
+        return '/'
+    if '\r' in value or '\n' in value:
+        return '/'
+    return value
+
+
+@app.route('/api/extension/login', methods=['POST'])
+@csrf_exempt
+def api_extension_login():
+    """浏览器扩展密码登录：返回一次性 Web 会话跳转地址。"""
+    client_ip = request.headers.get('X-Forwarded-For', request.remote_addr)
+    if client_ip:
+        client_ip = client_ip.split(',')[0].strip()
+
+    allowed, remaining_time = check_rate_limit(client_ip)
+    if not allowed:
+        return jsonify({
+            'success': False,
+            'error': f'登录失败次数过多，请在 {remaining_time} 秒后重试'
+        }), 429
+
+    data = request.get_json(silent=True) or {}
+    username = str(data.get('username') or '').strip()
+    password = str(data.get('password') or '')
+    username_ok = True if not username else secrets.compare_digest(username, get_login_username())
+    if not username_ok or not verify_login_password(password):
+        record_login_failure(client_ip)
+        error_message = '用户名或密码错误' if username else '密码错误'
+        return jsonify({'success': False, 'error': error_message}), 401
+
+    reset_login_attempts(client_ip)
+    prune_extension_login_tokens()
+
+    token = secrets.token_urlsafe(32)
+    next_path = normalize_extension_next_path(data.get('next') or '/')
+    extension_login_tokens[token] = {
+        'expires_at': time.time() + EXTENSION_LOGIN_TOKEN_TTL_SECONDS,
+        'next': next_path,
+    }
+
+    return jsonify({
+        'success': True,
+        'launch_url': url_for('extension_login', token=token, next=next_path),
+        'expires_in': EXTENSION_LOGIN_TOKEN_TTL_SECONDS,
+    })
+
+
+@app.route('/extension-login/<token>', methods=['GET'])
+@csrf_exempt
+def extension_login(token):
+    """消费扩展一次性登录票据，在服务端域名下建立 Web Session。"""
+    prune_extension_login_tokens()
+    payload = extension_login_tokens.pop(str(token or ''), None)
+    if not payload:
+        return redirect(url_for('login'))
+
+    session['logged_in'] = True
+    session.permanent = True
+    session.modified = True
+    return redirect(normalize_extension_next_path(request.args.get('next') or payload.get('next') or '/'))
+
+
 @app.route('/favicon.ico')
 def favicon():
     """返回内联 SVG favicon，避免 500 错误"""
@@ -80,36 +157,48 @@ def favicon():
 
 @app.route('/assets/index.css')
 def bundled_index_css():
-    css_root = os.path.join(app.static_folder, 'css', 'index')
-    css_parts = (
-        '01-base.css',
-        '02-navbar.css',
-        '03-layout.css',
-        '04-account-panel.css',
-        '05-email-content.css',
-        '06-modals-toast.css',
-        '07-meta.css',
-        '08-responsive.css',
-    )
+    """返回合并后的首页样式，避免代理层拦截 CSS @import 子请求。"""
+    static_root = Path(app.static_folder)
 
-    css_chunks = []
-    for filename in css_parts:
-        css_file_path = os.path.join(css_root, filename)
-        with open(css_file_path, 'r', encoding='utf-8') as css_file:
-            css_chunks.append(css_file.read())
-    combined_css = '\n\n'.join(css_chunks)
-    return Response(combined_css, mimetype='text/css')
+    combined_css = '\n\n'.join(
+        (static_root / filename).read_text(encoding='utf-8')
+        for filename in INDEX_CSS_FILES
+    )
+    response = Response(combined_css, mimetype='text/css')
+    response.headers['ETag'] = f'"index-{compute_static_assets_hash(INDEX_CSS_FILES)}"'
+    if request.args.get('v'):
+        response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    else:
+        response.headers['Cache-Control'] = 'no-cache, max-age=0'
+    return response
+
+
+@app.route('/assets/active-skin.css')
+def active_skin_css():
+    """返回当前启用皮肤的 CSS；失败时回退为空 classic 覆盖。"""
+    css_text, asset_hash = get_active_skin_css()
+    response = Response(css_text, mimetype='text/css')
+    response.headers['Cache-Control'] = 'public, max-age=300'
+    response.headers['ETag'] = f'"skin-{asset_hash}"'
+    return response
 
 
 @app.route('/')
 @login_required
 def index():
     """主页"""
-    return render_template(
+    response = make_response(render_template(
         'index.html',
         app_version=APP_VERSION,
         changelog_url=CHANGELOG_URL,
-    )
+        frontend_asset_hash=get_frontend_asset_hash(),
+        skin_asset_hash=get_active_skin_asset_hash(),
+    ))
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    response.headers['Expires'] = '0'
+    response.vary.add('Cookie')
+    return response
 
 
 @app.route('/api/version-status', methods=['GET'])
@@ -150,17 +239,17 @@ def get_csrf_token():
 def api_get_groups():
     """获取所有分组"""
     groups = load_groups()
-    movable_position = 1
     # 添加每个分组的邮箱数量
     for group in groups:
         if group['name'] == '临时邮箱':
             # 临时邮箱分组从 temp_emails 表获取数量
             group['account_count'] = get_temp_email_count()
+            group['descendant_account_count'] = group['account_count']
             group['sort_position'] = None
         else:
             group['account_count'] = get_group_account_count(group['id'])
-            group['sort_position'] = movable_position
-            movable_position += 1
+            group['descendant_account_count'] = get_group_account_count(group['id'], recursive=True)
+            group['sort_position'] = get_group_sort_position(group['id'])
     return jsonify({'success': True, 'groups': groups})
 
 
@@ -172,6 +261,7 @@ def api_get_group(group_id):
     if not group:
         return jsonify({'success': False, 'error': '分组不存在'})
     group['account_count'] = get_group_account_count(group_id)
+    group['descendant_account_count'] = get_group_account_count(group_id, recursive=True)
     group['sort_position'] = get_group_sort_position(group_id)
     return jsonify({'success': True, 'group': group})
 
@@ -188,24 +278,22 @@ def api_add_group():
     fallback_proxy_url_1 = data.get('fallback_proxy_url_1', '').strip()
     fallback_proxy_url_2 = data.get('fallback_proxy_url_2', '').strip()
     sort_position_raw = data.get('sort_position')
+    parent_id_raw = data.get('parent_id')
 
     if not name:
         return jsonify({'success': False, 'error': '分组名称不能为空'})
 
     try:
         sort_position = int(sort_position_raw) if sort_position_raw not in (None, '') else None
+        parent_id = normalize_group_parent_id(parent_id_raw)
     except (TypeError, ValueError):
-        return jsonify({'success': False, 'error': '排序位置无效'})
+        return jsonify({'success': False, 'error': '分组参数无效'})
 
-    group_id = add_group(
-        name,
-        description,
-        color,
-        proxy_url,
-        fallback_proxy_url_1,
-        fallback_proxy_url_2,
-        sort_position
-    )
+    valid_parent, parent_error, _ = validate_group_parent_for_create(parent_id)
+    if not valid_parent:
+        return jsonify({'success': False, 'error': parent_error})
+
+    group_id = add_group(name, description, color, proxy_url, fallback_proxy_url_1, fallback_proxy_url_2, sort_position, parent_id)
     if group_id:
         return jsonify({'success': True, 'message': '分组创建成功', 'group_id': group_id})
     else:
@@ -224,25 +312,31 @@ def api_update_group(group_id):
     fallback_proxy_url_1 = data.get('fallback_proxy_url_1', '').strip()
     fallback_proxy_url_2 = data.get('fallback_proxy_url_2', '').strip()
     sort_position_raw = data.get('sort_position')
+    parent_id_provided = 'parent_id' in data
+    parent_id_raw = data.get('parent_id') if parent_id_provided else None
 
     if not name:
         return jsonify({'success': False, 'error': '分组名称不能为空'})
 
     try:
         sort_position = int(sort_position_raw) if sort_position_raw not in (None, '') else None
+        parent_id = normalize_group_parent_id(parent_id_raw) if parent_id_provided else None
     except (TypeError, ValueError):
-        return jsonify({'success': False, 'error': '排序位置无效'})
+        return jsonify({'success': False, 'error': '分组参数无效'})
 
-    if update_group(
-        group_id,
-        name,
-        description,
-        color,
-        proxy_url,
-        fallback_proxy_url_1,
-        fallback_proxy_url_2,
-        sort_position
-    ):
+    if parent_id_provided:
+        valid_move, move_error = validate_group_move(group_id, parent_id)
+        if not valid_move:
+            return jsonify({'success': False, 'error': move_error})
+        update_success = update_group(
+            group_id, name, description, color, proxy_url,
+            fallback_proxy_url_1, fallback_proxy_url_2, sort_position,
+            parent_id=parent_id
+        )
+    else:
+        update_success = update_group(group_id, name, description, color, proxy_url, fallback_proxy_url_1, fallback_proxy_url_2, sort_position)
+
+    if update_success:
         return jsonify({'success': True, 'message': '分组更新成功'})
     else:
         return jsonify({'success': False, 'error': '更新失败'})
@@ -254,11 +348,17 @@ def api_delete_group(group_id):
     """删除分组"""
     if group_id == 1:
         return jsonify({'success': False, 'error': '默认分组不能删除'})
-    
-    if delete_group(group_id):
-        return jsonify({'success': True, 'message': '分组已删除，邮箱已移至默认分组'})
+
+    result = delete_group_tree(group_id)
+    if result.get('success'):
+        child_count = int(result.get('deleted_child_count') or 0)
+        return jsonify({
+            'success': True,
+            'message': '分组已删除，邮箱已移至默认分组',
+            'deleted_child_count': child_count,
+        })
     else:
-        return jsonify({'success': False, 'error': '删除失败'})
+        return jsonify({'success': False, 'error': result.get('error') or '删除失败'})
 
 
 @app.route('/api/groups/reorder', methods=['PUT'])
@@ -267,14 +367,53 @@ def api_reorder_groups():
     """重新排序分组"""
     data = request.json or {}
     group_ids = data.get('group_ids', [])
+    parent_id_raw = data.get('parent_id')
 
     if not isinstance(group_ids, list) or not all(isinstance(group_id, int) for group_id in group_ids):
         return jsonify({'success': False, 'error': '分组排序参数无效'})
 
-    if reorder_groups(group_ids):
+    try:
+        parent_id = normalize_group_parent_id(parent_id_raw)
+    except ValueError:
+        return jsonify({'success': False, 'error': '父分组无效'})
+
+    if reorder_groups(group_ids, parent_id):
         return jsonify({'success': True, 'message': '分组排序已更新'})
     else:
         return jsonify({'success': False, 'error': '分组排序失败'})
+
+
+def append_temp_email_export_sections(lines: List[str], temp_emails: List[Dict[str, Any]]) -> int:
+    exported_count = 0
+    gptmail_list = [te for te in temp_emails if te.get('provider', 'gptmail') == 'gptmail']
+    duckmail_list = [te for te in temp_emails if te.get('provider') == 'duckmail']
+    cloudflare_list = [te for te in temp_emails if te.get('provider') == 'cloudflare']
+
+    if gptmail_list:
+        lines.append('[gptmail]')
+        for te in gptmail_list:
+            lines.append(te['email'])
+            exported_count += 1
+
+    if duckmail_list:
+        lines.append('[duckmail]')
+        for te in duckmail_list:
+            duckmail_password = decrypt_data(te.get('duckmail_password', '')) if te.get('duckmail_password') else ''
+            lines.append(f"{te['email']}----{duckmail_password}")
+            exported_count += 1
+
+    if cloudflare_list:
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for te in cloudflare_list:
+            channel_name = str(te.get('cloudflare_channel_name') or 'default').strip() or 'default'
+            grouped.setdefault(channel_name, []).append(te)
+        for channel_name in sorted(grouped.keys(), key=str.lower):
+            lines.append(f'[cloudflare:{channel_name}]')
+            for te in grouped[channel_name]:
+                lines.append(te['email'])
+                exported_count += 1
+
+    return exported_count
 
 
 @app.route('/api/groups/<int:group_id>/export')
@@ -309,28 +448,7 @@ def api_export_group(group_id):
             return jsonify({'success': False, 'error': '该分组下没有临时邮箱'})
 
         lines.append(group['name'])
-
-        # 按渠道分组
-        gptmail_list = [te for te in temp_emails if te.get('provider', 'gptmail') == 'gptmail']
-        duckmail_list = [te for te in temp_emails if te.get('provider') == 'duckmail']
-        cloudflare_list = [te for te in temp_emails if te.get('provider') == 'cloudflare']
-
-        if gptmail_list:
-            lines.append('[gptmail]')
-            for te in gptmail_list:
-                lines.append(te['email'])
-
-        if duckmail_list:
-            lines.append('[duckmail]')
-            for te in duckmail_list:
-                duckmail_password = decrypt_data(te.get('duckmail_password', '')) if te.get('duckmail_password') else ''
-                lines.append(f"{te['email']}----{duckmail_password}")
-
-        if cloudflare_list:
-            lines.append('[cloudflare]')
-            for te in cloudflare_list:
-                cloudflare_jwt = decrypt_data(te.get('cloudflare_jwt', '')) if te.get('cloudflare_jwt') else ''
-                lines.append(f"{te['email']}----{cloudflare_jwt}")
+        append_temp_email_export_sections(lines, temp_emails)
 
         log_audit('export', 'group', str(group_id), f"导出临时邮箱分组的 {len(temp_emails)} 个临时邮箱")
     else:
@@ -375,6 +493,7 @@ def build_group_export_content(group_ids: List[int]) -> Dict[str, Any]:
     """生成与“导出选中分组”一致的导出内容。"""
     all_lines = []
     exported_group_ids = []
+    exported_account_ids = set()
     total_count = 0
 
     for group_id in group_ids:
@@ -389,46 +508,63 @@ def build_group_export_content(group_ids: List[int]) -> Dict[str, Any]:
 
             exported_group_ids.append(group_id)
             all_lines.append(group['name'])
-
-            gptmail_list = [te for te in temp_emails if te.get('provider', 'gptmail') == 'gptmail']
-            duckmail_list = [te for te in temp_emails if te.get('provider') == 'duckmail']
-            cloudflare_list = [te for te in temp_emails if te.get('provider') == 'cloudflare']
-
-            if gptmail_list:
-                all_lines.append('[gptmail]')
-                for te in gptmail_list:
-                    all_lines.append(te['email'])
-                    total_count += 1
-
-            if duckmail_list:
-                all_lines.append('[duckmail]')
-                for te in duckmail_list:
-                    duckmail_password = decrypt_data(te.get('duckmail_password', '')) if te.get('duckmail_password') else ''
-                    all_lines.append(f"{te['email']}----{duckmail_password}")
-                    total_count += 1
-
-            if cloudflare_list:
-                all_lines.append('[cloudflare]')
-                for te in cloudflare_list:
-                    cloudflare_jwt = decrypt_data(te.get('cloudflare_jwt', '')) if te.get('cloudflare_jwt') else ''
-                    all_lines.append(f"{te['email']}----{cloudflare_jwt}")
-                    total_count += 1
+            total_count += append_temp_email_export_sections(all_lines, temp_emails)
             continue
 
-        accounts = load_accounts(group_id)
+        accounts = [
+            account for account in load_accounts(group_id)
+            if int(account.get('id') or 0) not in exported_account_ids
+        ]
         if not accounts:
             continue
 
         exported_group_ids.append(group_id)
         all_lines.append(group['name'])
         for acc in accounts:
+            exported_account_ids.add(int(acc.get('id') or 0))
             all_lines.append(format_account_export_line(acc))
             total_count += 1
 
     return {
         'content': '\n'.join(all_lines),
+        'lines': all_lines,
         'total_count': total_count,
         'group_ids': exported_group_ids,
+    }
+
+
+def load_accounts_by_ids_for_export(account_ids: List[int]) -> List[Dict[str, Any]]:
+    normalized_ids = normalize_account_ids(account_ids)
+    if not normalized_ids:
+        return []
+
+    db = get_db()
+    accounts_by_id = {}
+    for chunk_ids in chunk_account_ids(normalized_ids):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows = db.execute(f'''
+            SELECT a.*, g.name as group_name, g.color as group_color
+            FROM accounts a
+            LEFT JOIN groups g ON a.group_id = g.id
+            WHERE a.id IN ({placeholders})
+        ''', chunk_ids).fetchall()
+        for account in serialize_account_rows(rows, db):
+            accounts_by_id[int(account['id'])] = account
+
+    return [
+        accounts_by_id[account_id]
+        for account_id in normalized_ids
+        if account_id in accounts_by_id
+    ]
+
+
+def build_selected_account_export_content(account_ids: List[int]) -> Dict[str, Any]:
+    accounts = load_accounts_by_ids_for_export(account_ids)
+    lines = [format_account_export_line(account) for account in accounts]
+    return {
+        'content': '\n'.join(lines),
+        'total_count': len(accounts),
+        'account_ids': [int(account['id']) for account in accounts],
     }
 
 
@@ -490,9 +626,10 @@ def api_export_all_accounts():
 @app.route('/api/accounts/export-selected', methods=['POST'])
 @login_required
 def api_export_selected_accounts():
-    """导出选中分组的邮箱账号为 TXT 文件（需要二次验证）"""
-    data = request.json
+    """导出选中分组或选中账号为 TXT 文件（需要二次验证）"""
+    data = request.get_json(silent=True) or {}
     group_ids = data.get('group_ids', [])
+    account_ids = data.get('account_ids', [])
     verify_token = data.get('verify_token')
 
     # 检查二次验证token（使用内存存储）
@@ -517,6 +654,31 @@ def api_export_selected_accounts():
     
     # 清除验证token（一次性使用）
     del export_verify_tokens[verify_token]
+
+    if account_ids:
+        export_payload = build_selected_account_export_content(account_ids)
+        total_count = export_payload['total_count']
+
+        if total_count == 0:
+            return jsonify({'success': False, 'error': '选中的账号不存在或没有可导出的邮箱账号'})
+
+        log_audit(
+            'export',
+            'selected_accounts',
+            ','.join(map(str, export_payload['account_ids'])),
+            f"导出选中的 {total_count} 个账号"
+        )
+
+        filename = f"selected_accounts_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        encoded_filename = quote(filename)
+
+        return Response(
+            export_payload['content'],
+            mimetype='text/plain; charset=utf-8',
+            headers={
+                'Content-Disposition': f"attachment; filename*=UTF-8''{encoded_filename}"
+            }
+        )
 
     if not group_ids:
         return jsonify({'success': False, 'error': '请选择要导出的分组'})
@@ -641,7 +803,7 @@ def api_get_accounts():
     # 返回时隐藏敏感信息
     safe_accounts = []
     for acc in accounts:
-        safe_accounts.append(serialize_account_summary(acc))
+        safe_accounts.append(serialize_account_summary(acc, {}))
     total = count_accounts(group_id, tag_ids=list_args['tag_ids'], include_untagged=list_args['include_untagged'])
     return jsonify(build_account_list_response(
         safe_accounts,
@@ -657,13 +819,14 @@ def api_get_accounts():
 def api_external_get_accounts():
     """对外 API：通过 API Key 获取邮箱账号列表"""
     group_id = request.args.get('group_id', type=int)
-    accounts = load_accounts(group_id)
+    accounts = load_accounts(group_id, include_descendants=False)
 
     safe_accounts = []
     for acc in accounts:
         safe_accounts.append(
             serialize_account_summary(
                 acc,
+                {},
                 include_client_meta=False,
                 include_imap_meta=False
             )
@@ -1005,19 +1168,66 @@ def api_batch_update_account_forwarding():
     })
 
 
+@app.route('/api/accounts/batch-update-proxy', methods=['POST'])
+@login_required
+def api_batch_update_account_proxy():
+    """批量更新账号级代理配置"""
+    data = request.json or {}
+    result = update_accounts_proxy_by_ids(
+        data.get('account_ids', []),
+        str(data.get('proxy_url', '') or '').strip(),
+        str(data.get('fallback_proxy_url_1', '') or '').strip(),
+        str(data.get('fallback_proxy_url_2', '') or '').strip(),
+    )
+    if not result.get('success'):
+        return jsonify(result)
+
+    updated_count = result.get('updated_count', 0)
+    unchanged_count = result.get('unchanged_count', 0)
+    is_clearing = not any((
+        str(data.get('proxy_url', '') or '').strip(),
+        str(data.get('fallback_proxy_url_1', '') or '').strip(),
+        str(data.get('fallback_proxy_url_2', '') or '').strip(),
+    ))
+
+    if updated_count:
+        action_label = '清空账号代理，改为继承分组代理' if is_clearing else '设置账号代理'
+        message = f'已为 {updated_count} 个账号{action_label}'
+        if unchanged_count:
+            message += f'，{unchanged_count} 个账号无需更新'
+    elif unchanged_count:
+        message = f'所选 {unchanged_count} 个账号代理配置无需更新'
+    else:
+        message = '没有可更新的账号'
+
+    return jsonify({
+        'success': True,
+        'message': message,
+        'updated_count': updated_count,
+        'updated_accounts': result.get('updated_accounts', []),
+        'unchanged_count': unchanged_count,
+        'missing_ids': result.get('missing_ids', []),
+    })
+
+
 
 @app.route('/api/accounts/search', methods=['GET'])
 @login_required
 def api_search_accounts():
-    """全局搜索账号"""
+    """搜索账号"""
     query = request.args.get('q', '').strip()
+    group_id = request.args.get('group_id', type=int)
     list_args = get_account_list_request_args()
 
     if not query:
         return jsonify(build_account_list_response([], 0, list_args['limit'], list_args['offset']))
 
+    if len(normalize_account_search_terms(query)) > ACCOUNT_SEARCH_MAX_TERMS:
+        return jsonify({'success': False, 'error': f'搜索关键词最多支持 {ACCOUNT_SEARCH_MAX_TERMS} 个'}), 400
+
     accounts = search_account_records(
         query,
+        group_id=group_id,
         limit=list_args['limit'],
         offset=list_args['offset'],
         sort_by=list_args['sort_by'],
@@ -1030,6 +1240,7 @@ def api_search_accounts():
         safe_accounts.append(serialize_account_summary(acc, {}))
 
     total = count_accounts(
+        group_id,
         query=query,
         tag_ids=list_args['tag_ids'],
         include_untagged=list_args['include_untagged'],
@@ -1055,26 +1266,69 @@ def api_get_account(account_id):
         'account': {
             'id': account['id'],
             'email': account['email'],
-            'password': account['password'],
+            'has_password': bool(account.get('password')),
             'client_id': account['client_id'],
             'refresh_token': account['refresh_token'],
             'account_type': account.get('account_type', 'outlook'),
             'provider': account.get('provider', 'outlook'),
             'imap_host': account.get('imap_host', ''),
             'imap_port': account.get('imap_port', 993),
-            'imap_password': account.get('imap_password', ''),
+            'has_imap_password': bool(account.get('imap_password')),
             'aliases': account.get('aliases', []),
             'alias_count': account.get('alias_count', 0),
             'matched_alias': account.get('matched_alias', ''),
             'forward_enabled': bool(account.get('forward_enabled')),
+            'forward_last_checked_at': account.get('forward_last_checked_at', ''),
+            'proxy_url': account.get('proxy_url', '') or '',
+            'fallback_proxy_url_1': account.get('fallback_proxy_url_1', '') or '',
+            'fallback_proxy_url_2': account.get('fallback_proxy_url_2', '') or '',
+            'proxy_override_enabled': account_has_proxy_override(account),
             'group_id': account.get('group_id'),
             'group_name': account.get('group_name', '默认分组'),
             'sort_order': normalize_account_sort_order(account.get('sort_order', 0)),
             'remark': account.get('remark', ''),
             'status': account.get('status', 'active'),
             'created_at': account.get('created_at', ''),
-            'updated_at': account.get('updated_at', '')
+            'updated_at': account.get('updated_at', ''),
+            'tags': get_account_tags(account['id'])
         }
+    })
+
+
+@app.route('/api/accounts/<int:account_id>/secrets', methods=['POST'])
+@login_required
+def api_get_account_secrets(account_id):
+    """二次验证后获取账号敏感密码字段"""
+    account = get_account_by_id(account_id)
+    if not account:
+        return jsonify({'success': False, 'error': '账号不存在'}), 404
+
+    data = request.get_json(silent=True) or {}
+    password = str(data.get('password') or '')
+    requested_field = str(data.get('field') or '').strip()
+    if not password:
+        return jsonify({'success': False, 'error': '请输入登录密码'})
+    if requested_field and requested_field not in {'password', 'imap_password'}:
+        return jsonify({'success': False, 'error': '密码字段无效'}), 400
+
+    if not verify_login_password(password):
+        return jsonify({'success': False, 'error': '密码错误'})
+
+    secrets_payload = {}
+    if not requested_field or requested_field == 'password':
+        secrets_payload['password'] = account.get('password', '') or ''
+    if not requested_field or requested_field == 'imap_password':
+        secrets_payload['imap_password'] = account.get('imap_password', '') or ''
+
+    log_audit(
+        'reveal_secret',
+        'account',
+        str(account_id),
+        f"二次验证后查看账号 '{account.get('email', '')}' 的{requested_field or '密码'}字段"
+    )
+    return jsonify({
+        'success': True,
+        'secrets': secrets_payload
     })
 
 
@@ -1129,13 +1383,19 @@ def api_replace_account_aliases_endpoint(account_id):
 @login_required
 def api_add_account():
     """添加账号"""
-    data = request.json
+    data = request.json or {}
     account_str = data.get('account_string', '')
     group_id = data.get('group_id', 1)
     account_format = data.get('account_format', 'client_id_refresh_token')
     provider = data.get('provider', 'outlook')
     forward_enabled = bool(data.get('forward_enabled', False))
     sort_order = parse_account_sort_order_input(data.get('sort_order')) if 'sort_order' in data else None
+    remark = sanitize_input(str(data.get('remark', '') or '').strip(), max_length=500)
+    status = normalize_account_status(data.get('status', 'active'))
+    tag_ids = normalize_tag_ids_input(data.get('tag_ids', []))
+    proxy_url = str(data.get('proxy_url', '') or '').strip()
+    fallback_proxy_url_1 = str(data.get('fallback_proxy_url_1', '') or '').strip()
+    fallback_proxy_url_2 = str(data.get('fallback_proxy_url_2', '') or '').strip()
     imap_host = (data.get('imap_host', '') or '').strip()
     try:
         imap_port = int(data.get('imap_port', 993) or 993)
@@ -1161,9 +1421,21 @@ def api_add_account():
         else:
             invalid_count += 1
 
-    result = add_accounts_bulk(parsed_accounts, group_id, forward_enabled, sort_order)
+    result = add_accounts_bulk(
+        parsed_accounts,
+        group_id,
+        forward_enabled,
+        sort_order,
+        remark,
+        status,
+        tag_ids,
+        proxy_url,
+        fallback_proxy_url_1,
+        fallback_proxy_url_2,
+    )
     added = result.get('added_count', 0)
     skipped_count = result.get('skipped_count', 0)
+    tagged_count = result.get('tagged_count', 0)
     
     if added > 0:
         message = f'成功添加 {added} 个账号'
@@ -1180,6 +1452,7 @@ def api_add_account():
             'added_count': added,
             'skipped_count': skipped_count,
             'invalid_count': invalid_count,
+            'tagged_count': tagged_count,
         })
     else:
         return jsonify({
@@ -1194,9 +1467,6 @@ def api_add_account():
 @login_required
 def api_update_account(account_id):
     """更新账号"""
-    if 'api_update_account_v2' in globals():
-        return api_update_account_v2(account_id)
-
     data = request.json
 
     # 检查是否只更新状态
@@ -1204,22 +1474,32 @@ def api_update_account(account_id):
         # 只更新状态
         return api_update_account_status(account_id, data['status'])
 
+    current_account = get_account_by_id(account_id) or {}
     email_addr = data.get('email', '')
-    password = data.get('password', '')
+    password = data['password'] if 'password' in data else current_account.get('password', '')
     client_id = data.get('client_id', '')
     refresh_token = data.get('refresh_token', '')
     account_type = data.get('account_type', 'outlook')
     provider = data.get('provider', 'outlook')
     imap_host = (data.get('imap_host', '') or '').strip()
     imap_port = data.get('imap_port', 993)
-    imap_password = data.get('imap_password', '')
+    imap_password = data['imap_password'] if 'imap_password' in data else current_account.get('imap_password', '')
     group_id = data.get('group_id', 1)
     sort_order = parse_account_sort_order_input(data.get('sort_order')) if 'sort_order' in data else None
     remark = sanitize_input(data.get('remark', ''), max_length=200)
     status = data.get('status', 'active')
     forward_enabled = bool(data.get('forward_enabled', False))
+    proxy_url = str(data.get('proxy_url', current_account.get('proxy_url', '')) or '').strip()
+    fallback_proxy_url_1 = str(
+        data.get('fallback_proxy_url_1', current_account.get('fallback_proxy_url_1', '')) or ''
+    ).strip()
+    fallback_proxy_url_2 = str(
+        data.get('fallback_proxy_url_2', current_account.get('fallback_proxy_url_2', '')) or ''
+    ).strip()
     aliases_provided = 'aliases' in data
     aliases = parse_alias_payload(data.get('aliases', [])) if aliases_provided else []
+    tag_ids_provided = 'tag_ids' in data
+    normalized_tag_ids = normalize_tag_ids_input(data.get('tag_ids', [])) if tag_ids_provided else []
 
     provider_meta = get_provider_meta(provider, email_addr)
     is_outlook = (account_type == 'outlook') or provider_meta['key'] == 'outlook'
@@ -1254,16 +1534,24 @@ def api_update_account(account_id):
 
     if update_account(
         account_id, email_addr, password, client_id, refresh_token, group_id, sort_order, remark, status,
-        account_type, provider, imap_host, imap_port, imap_password, forward_enabled
+        account_type, provider, imap_host, imap_port, imap_password, forward_enabled,
+        proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
     ):
         cleaned_aliases = get_account_aliases(account_id)
+        db = get_db()
         if aliases_provided:
-            db = get_db()
             alias_success, cleaned_aliases, alias_errors = replace_account_aliases(account_id, email_addr, aliases, db)
             if not alias_success:
                 db.rollback()
                 return jsonify({'success': False, 'error': '；'.join(alias_errors), 'errors': alias_errors})
-            db.commit()
+        if tag_ids_provided:
+            db.execute('DELETE FROM account_tags WHERE account_id = ?', (account_id,))
+            for tid in normalized_tag_ids:
+                db.execute(
+                    'INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)',
+                    (account_id, tid)
+                )
+        db.commit()
         return jsonify({'success': True, 'message': '账号更新成功', 'aliases': cleaned_aliases})
     else:
         return jsonify({'success': False, 'error': '更新失败'})
@@ -1272,8 +1560,8 @@ def api_update_account(account_id):
 def api_update_account_status(account_id: int, status: str):
     """只更新账号状态"""
     normalized_status = str(status or '').strip().lower()
-    if normalized_status not in ('active', 'inactive'):
-        return jsonify({'success': False, 'error': '状态无效，仅支持 active / inactive'}), 400
+    if normalized_status not in {'active', 'inactive'}:
+        return jsonify({'success': False, 'error': 'status must be active / inactive'}), 400
 
     db = get_db()
     try:
@@ -1333,4 +1621,3 @@ def api_batch_delete_accounts():
 
 
 # ==================== 账号刷新 API ====================
-

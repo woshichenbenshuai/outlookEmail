@@ -84,6 +84,26 @@ class ImapFolderResolutionTests(unittest.TestCase):
         self.assertEqual(parsed['client_id'], '24d9a0ed-8787-4584-883c-2fd79308940a')
         self.assertEqual(parsed['refresh_token'], '0.AXEA_refresh')
 
+    def test_email_query_candidates_combine_plus_and_gmail_suffix_fallbacks(self):
+        candidates = web_outlook_app.build_email_query_candidates('User+Team+Code@Gmail.com')
+
+        self.assertEqual(candidates, [
+            'user+team+code@gmail.com',
+            'user+team@gmail.com',
+            'user@gmail.com',
+            'user+team+code@googlemail.com',
+            'user+team@googlemail.com',
+            'user@googlemail.com',
+        ])
+
+    def test_email_query_candidates_do_not_add_gmail_suffix_for_other_domains(self):
+        candidates = web_outlook_app.build_email_query_candidates('alias+team@example.com')
+
+        self.assertEqual(candidates, [
+            'alias+team@example.com',
+            'alias@example.com',
+        ])
+
     def test_resolve_126_inbox_from_listed_folder(self):
         mail = FakeMail(
             selectable={'INBOX.收件箱'},
@@ -186,6 +206,57 @@ class ImapFolderResolutionTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in result['emails']], ['1', '2'])
         self.assertEqual(result['emails'][0]['date'], '14-Apr-2026 10:00:00 +0000')
         self.assertTrue(mail.logged_out)
+
+    def test_custom_imap_has_more_tracks_older_pages(self):
+        class PaginatedMail(FakeMail):
+            def uid(self, command, *args, **kwargs):
+                if command == 'SEARCH':
+                    return 'OK', [b' '.join(str(index).encode('utf-8') for index in range(1, 46))]
+                if command == 'FETCH':
+                    uid = args[0]
+                    uid_text = uid.decode('utf-8') if isinstance(uid, (bytes, bytearray)) else str(uid)
+                    minute = int(uid_text) % 60
+                    internal_date = f'14-Apr-2026 08:{minute:02d}:00 +0000'
+                    raw_email = (
+                        f"Subject: page message {uid_text}\r\n"
+                        "From: sender@example.com\r\n"
+                        "To: user@example.com\r\n"
+                        f"Date: Tue, 14 Apr 2026 08:{minute:02d}:00 +0000\r\n"
+                        "\r\n"
+                        "hello\r\n"
+                    ).encode('utf-8')
+                    return 'OK', [(
+                        f'{uid_text} (FLAGS () INTERNALDATE "{internal_date}" RFC822 {{{len(raw_email)}}}'.encode('utf-8'),
+                        raw_email,
+                    )]
+                return super().uid(command, *args, **kwargs)
+
+        def fetch_page(skip):
+            mail = PaginatedMail(selectable={'INBOX'})
+            with patch.object(web_outlook_app, 'create_imap_connection', return_value=mail):
+                result = web_outlook_app.get_emails_imap_generic(
+                    email_addr='user@example.com',
+                    imap_password='secret',
+                    imap_host='imap.example.com',
+                    provider='custom',
+                    folder='inbox',
+                    skip=skip,
+                    top=20,
+                )
+            self.assertTrue(result['success'])
+            self.assertTrue(mail.logged_out)
+            return result
+
+        first_page = fetch_page(0)
+        middle_page = fetch_page(20)
+        final_page = fetch_page(40)
+
+        self.assertEqual(first_page['emails'][0]['id'], '45')
+        self.assertTrue(first_page['has_more'])
+        self.assertEqual(middle_page['emails'][0]['id'], '25')
+        self.assertTrue(middle_page['has_more'])
+        self.assertEqual(final_page['emails'][0]['id'], '5')
+        self.assertFalse(final_page['has_more'])
 
     def test_gmail_imap_list_reads_seen_flag_from_split_fetch_response(self):
         raw_email = (
@@ -425,6 +496,55 @@ class ImapFolderResolutionTests(unittest.TestCase):
         self.assertEqual(result['email']['subject'], 'detail fallback payload')
         self.assertIn('detail body from sequence fetch', result['email']['body'])
 
+    def test_custom_imap_raw_fetch_uses_sequence_fallback_when_uid_fetch_has_no_payload(self):
+        raw_email = (
+            b"Subject: raw fallback payload\r\n"
+            b"From: sender@example.com\r\n"
+            b"To: user@example.com\r\n"
+            b"Date: Tue, 14 Apr 2026 08:20:50 +0000\r\n"
+            b"\r\n"
+            b"raw body from sequence fetch\r\n"
+        )
+
+        class RawFetchFallbackMail(FakeMail):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.uid_fetch_calls = []
+                self.sequence_fetch_calls = []
+
+            def uid(self, command, *args, **kwargs):
+                if command == 'FETCH':
+                    self.uid_fetch_calls.append((command, args))
+                    return 'OK', [None]
+                return super().uid(command, *args, **kwargs)
+
+            def fetch(self, message_id, query):
+                self.sequence_fetch_calls.append((message_id, query))
+                if str(message_id) == '9':
+                    return 'OK', [(
+                        b'9 (RFC822 {128}',
+                        raw_email,
+                    )]
+                return 'NO', [b'not found']
+
+        mail = RawFetchFallbackMail(selectable={'INBOX'}, list_entries=[b'(\\HasNoChildren) "." "INBOX"'])
+
+        with patch.object(web_outlook_app, 'create_imap_connection', return_value=mail):
+            result = web_outlook_app.get_raw_email_imap_generic(
+                email_addr='user@example.com',
+                imap_password='secret',
+                imap_host='imap.example.com',
+                imap_port=993,
+                message_id='9',
+                folder='inbox',
+                provider='custom',
+            )
+
+        self.assertEqual(result, raw_email)
+        self.assertEqual(mail.uid_fetch_calls, [('FETCH', ('9', '(RFC822)'))])
+        self.assertEqual(mail.sequence_fetch_calls, [('9', '(RFC822)')])
+        self.assertTrue(mail.logged_out)
+
     def test_custom_imap_uses_exists_count_when_search_returns_empty(self):
         raw_email = (
             b"Subject: exists fallback\r\n"
@@ -558,6 +678,53 @@ class ImapFolderResolutionTests(unittest.TestCase):
         self.assertFalse(merged['folder_summaries']['junkemail']['has_more'])
         self.assertEqual(merged['folder_summaries']['junkemail']['error'], {'message': 'junk failed'})
 
+    def test_get_email_detail_imap_defaults_to_uid_fetch(self):
+        message = EmailMessage()
+        message['Subject'] = 'Default UID detail'
+        message['From'] = 'sender@example.com'
+        message['To'] = 'reader@example.com'
+        message.set_content('detail body')
+        raw_email = message.as_bytes()
+
+        class DetailMail:
+            def __init__(self):
+                self.uid_calls = []
+                self.fetch_calls = []
+
+            def authenticate(self, *_args, **_kwargs):
+                return 'OK', [b'authenticated']
+
+            def select(self, *_args, **_kwargs):
+                return 'OK', [b'1']
+
+            def uid(self, command, message_id, query):
+                self.uid_calls.append((command, message_id, query))
+                return 'OK', [(b'7 (RFC822 {128}', raw_email)]
+
+            def fetch(self, message_id, query):
+                self.fetch_calls.append((message_id, query))
+                return 'NO', []
+
+            def logout(self):
+                return 'BYE', [b'logout']
+
+        mail = DetailMail()
+        with patch.object(web_outlook_app, 'get_access_token_imap', return_value='access-token'), \
+             patch.object(web_outlook_app.imaplib, 'IMAP4_SSL', return_value=mail):
+            detail = web_outlook_app.get_email_detail_imap(
+                'reader@example.com',
+                'client-id',
+                'refresh-token',
+                '7',
+                'inbox',
+            )
+
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail['subject'], 'Default UID detail')
+        self.assertEqual(mail.uid_calls[0][0], 'FETCH')
+        self.assertEqual(mail.uid_calls[0][1], '7')
+        self.assertEqual(mail.fetch_calls, [])
+
 
 class ExternalAccountsApiTests(unittest.TestCase):
     def setUp(self):
@@ -572,6 +739,10 @@ class ExternalAccountsApiTests(unittest.TestCase):
             db.execute('DELETE FROM account_aliases')
             db.execute('DELETE FROM account_refresh_logs')
             db.execute('DELETE FROM accounts')
+            db.execute('DELETE FROM temp_email_tags')
+            db.execute('DELETE FROM temp_email_messages')
+            db.execute('DELETE FROM temp_emails')
+            db.execute('DELETE FROM cloudflare_channels')
             db.execute('DELETE FROM tags')
             db.execute("DELETE FROM groups WHERE name NOT IN ('默认分组', '临时邮箱')")
             db.commit()
@@ -594,6 +765,7 @@ class ExternalAccountsApiTests(unittest.TestCase):
 
             account = web_outlook_app.get_account_by_email('user@outlook.com')
             self.assertIsNotNone(account)
+            self.account_id = account['id']
 
             alias_ok, _, alias_errors = web_outlook_app.replace_account_aliases(
                 account['id'],
@@ -612,7 +784,261 @@ class ExternalAccountsApiTests(unittest.TestCase):
                 ''',
                 (account['id'], account['email'], 'manual', 'success', None)
             )
+            db.execute(
+                '''
+                UPDATE accounts
+                SET last_refresh_status = 'success',
+                    last_refresh_error = NULL,
+                    last_refresh_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                ''',
+                (account['id'],),
+            )
             db.commit()
+
+    def create_cloudflare_channel(self, name='cfmail-test'):
+        with self.app.app_context():
+            channel_id, error = web_outlook_app.create_cloudflare_channel(
+                name=name,
+                worker_domain=f'{name}.example.workers.dev',
+                email_domains=f'{name}.example.com',
+                admin_password=f'{name}-admin',
+                enabled=True,
+                is_default=True,
+            )
+            self.assertIsNone(error)
+            self.assertIsNotNone(channel_id)
+            return channel_id
+
+    def test_global_refresh_logs_clamps_invalid_and_large_pagination(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM account_refresh_logs')
+            for index in range(3):
+                db.execute(
+                    """
+                    INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message, created_at)
+                    VALUES (?, ?, 'manual', 'success', NULL, datetime('now', ?))
+                    """,
+                    (self.account_id, f'user-{index}@outlook.com', f'-{index} minutes')
+                )
+            db.commit()
+
+        invalid_response = self.client.get('/api/accounts/refresh-logs?limit=abc&offset=bad')
+        self.assertEqual(invalid_response.status_code, 200)
+        invalid_payload = invalid_response.get_json()
+        self.assertTrue(invalid_payload['success'])
+        self.assertIn('logs', invalid_payload)
+
+        large_response = self.client.get('/api/accounts/refresh-logs?limit=999999&offset=0')
+        self.assertEqual(large_response.status_code, 200)
+        with patch.object(web_outlook_app, 'get_db') as db_mock:
+            db_mock.return_value.execute.return_value.fetchall.return_value = []
+            self.client.get('/api/accounts/refresh-logs?limit=999999&offset=-5')
+        execute_args = db_mock.return_value.execute.call_args.args
+        self.assertEqual(execute_args[1], (web_outlook_app.LOG_PAGINATION_MAX_LIMIT, 0))
+
+    def test_refresh_logs_prefer_current_account_email_over_log_email(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        current_email = 'current-user@outlook.com'
+        log_email = 'old-log-user@outlook.com'
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM account_refresh_logs')
+            db.execute(
+                'UPDATE accounts SET email = ? WHERE id = ?',
+                (current_email, self.account_id),
+            )
+            db.execute(
+                '''
+                INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message, created_at)
+                VALUES (?, ?, 'manual', 'success', NULL, '2026-05-28 10:00:00')
+                ''',
+                (self.account_id, log_email),
+            )
+            db.commit()
+
+        global_response = self.client.get('/api/accounts/refresh-logs')
+        self.assertEqual(global_response.status_code, 200)
+        global_payload = global_response.get_json()
+        self.assertTrue(global_payload['success'])
+        self.assertEqual(global_payload['logs'][0]['account_email'], current_email)
+        self.assertEqual(global_payload['logs'][0]['account_id'], self.account_id)
+        self.assertEqual(global_payload['logs'][0]['refresh_type'], 'manual')
+        self.assertEqual(global_payload['logs'][0]['status'], 'success')
+        self.assertIn('created_at', global_payload['logs'][0])
+
+        account_response = self.client.get(f'/api/accounts/{self.account_id}/refresh-logs')
+        self.assertEqual(account_response.status_code, 200)
+        account_payload = account_response.get_json()
+        self.assertTrue(account_payload['success'])
+        self.assertEqual(account_payload['logs'][0]['account_email'], current_email)
+
+    def test_refresh_logs_fall_back_to_log_email_when_account_missing(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        log_email = 'deleted-account-log@outlook.com'
+        missing_account_id = self.account_id + 1000
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM account_refresh_logs')
+            db.commit()
+            db.execute('PRAGMA foreign_keys = OFF')
+            db.execute(
+                '''
+                INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message, created_at)
+                VALUES (?, ?, 'manual', 'failed', 'gone', '2026-05-28 10:00:00')
+                ''',
+                (missing_account_id, log_email),
+            )
+            db.commit()
+            db.execute('PRAGMA foreign_keys = ON')
+
+        response = self.client.get('/api/accounts/refresh-logs')
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['logs'][0]['account_email'], log_email)
+        self.assertEqual(payload['logs'][0]['account_id'], missing_account_id)
+        self.assertEqual(payload['logs'][0]['error_message'], 'gone')
+
+    def test_account_refresh_logs_clamps_invalid_and_large_pagination(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        invalid_response = self.client.get(f'/api/accounts/{self.account_id}/refresh-logs?limit=abc&offset=bad')
+        self.assertEqual(invalid_response.status_code, 200)
+        payload = invalid_response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertIn('logs', payload)
+
+        with patch.object(web_outlook_app, 'get_db') as db_mock:
+            db_mock.return_value.execute.return_value.fetchall.return_value = []
+            self.client.get(f'/api/accounts/{self.account_id}/refresh-logs?limit=999999&offset=-5')
+        execute_args = db_mock.return_value.execute.call_args.args
+        self.assertEqual(execute_args[1], (self.account_id, web_outlook_app.LOG_PAGINATION_MAX_LIMIT, 0))
+
+    def test_failed_refresh_logs_keep_json_shape_with_ignored_pagination_inputs(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute(
+                """
+                UPDATE accounts
+                SET last_refresh_status = 'failed',
+                    last_refresh_error = 'expired token',
+                    last_refresh_at = '2026-04-27 11:00:00'
+                WHERE id = ?
+                """,
+                (self.account_id,),
+            )
+            db.commit()
+
+        response = self.client.get('/api/accounts/refresh-logs/failed?limit=abc&offset=bad')
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertIn('logs', payload)
+        self.assertTrue(payload['logs'])
+        self.assertIn('account_email', payload['logs'][0])
+        self.assertIn('refresh_type', payload['logs'][0])
+
+    def test_global_forwarding_logs_clamps_invalid_and_large_pagination(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM forwarding_logs')
+            for index in range(3):
+                db.execute(
+                    """
+                    INSERT INTO forwarding_logs (account_id, account_email, message_id, channel, status, error_message, created_at)
+                    VALUES (?, ?, ?, 'smtp', 'success', NULL, datetime('now', ?))
+                    """,
+                    (self.account_id, 'user@outlook.com', f'msg-{index}', f'-{index} minutes')
+                )
+            db.commit()
+
+        invalid_response = self.client.get('/api/accounts/forwarding-logs?limit=abc&offset=bad')
+        self.assertEqual(invalid_response.status_code, 200)
+        invalid_payload = invalid_response.get_json()
+        self.assertTrue(invalid_payload['success'])
+        self.assertIn('logs', invalid_payload)
+
+        with patch.object(web_outlook_app, 'get_db') as db_mock:
+            db_mock.return_value.execute.return_value.fetchall.return_value = []
+            self.client.get('/api/accounts/forwarding-logs?limit=999999&offset=-5')
+        execute_args = db_mock.return_value.execute.call_args.args
+        self.assertEqual(execute_args[1], (web_outlook_app.LOG_PAGINATION_MAX_LIMIT, 0))
+
+    def test_failed_forwarding_logs_clamps_invalid_and_large_pagination(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        invalid_response = self.client.get('/api/accounts/forwarding-logs/failed?limit=abc&offset=bad')
+        self.assertEqual(invalid_response.status_code, 200)
+        payload = invalid_response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertIn('logs', payload)
+
+        with patch.object(web_outlook_app, 'get_db') as db_mock:
+            db_mock.return_value.execute.return_value.fetchall.return_value = []
+            self.client.get('/api/accounts/forwarding-logs/failed?limit=999999&offset=-5')
+        execute_args = db_mock.return_value.execute.call_args.args
+        self.assertEqual(execute_args[1], (web_outlook_app.LOG_PAGINATION_MAX_LIMIT, 0))
+
+    def test_account_forwarding_logs_clamps_and_filters_by_account(self):
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM forwarding_logs')
+            db.execute(
+                """
+                INSERT INTO forwarding_logs (account_id, account_email, message_id, channel, status, error_message, created_at)
+                VALUES (?, ?, 'target-msg', 'smtp', 'failed', 'boom', datetime('now'))
+                """,
+                (self.account_id, 'user@outlook.com')
+            )
+            self.assertTrue(web_outlook_app.add_account(
+                'other@outlook.com',
+                'password123',
+                'other-client-id',
+                'other-refresh-token',
+                group_id=1,
+            ))
+            other_account = web_outlook_app.get_account_by_email('other@outlook.com')
+            self.assertIsNotNone(other_account)
+            db.execute(
+                """
+                INSERT INTO forwarding_logs (account_id, account_email, message_id, channel, status, error_message, created_at)
+                VALUES (?, ?, 'other-msg', 'smtp', 'failed', 'boom', datetime('now'))
+                """,
+                (other_account['id'], 'other@outlook.com')
+            )
+            db.commit()
+
+        invalid_response = self.client.get(f'/api/accounts/{self.account_id}/forwarding-logs?limit=abc&offset=bad')
+        self.assertEqual(invalid_response.status_code, 200)
+        payload = invalid_response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual([row['message_id'] for row in payload['logs']], ['target-msg'])
+        self.assertIn('account', payload)
+
+        with patch.object(web_outlook_app, 'get_db') as db_mock:
+            db_mock.return_value.execute.return_value.fetchall.return_value = []
+            with patch.object(web_outlook_app, 'get_account_by_id', return_value={
+                'id': self.account_id,
+                'email': 'user@outlook.com',
+                'status': 'active',
+                'forward_enabled': True,
+                'forward_last_checked_at': '',
+            }):
+                self.client.get(f'/api/accounts/{self.account_id}/forwarding-logs?limit=999999&offset=-5')
+        execute_args = db_mock.return_value.execute.call_args.args
+        self.assertEqual(execute_args[1], (self.account_id, web_outlook_app.LOG_PAGINATION_MAX_LIMIT, 0))
 
     def test_external_accounts_requires_api_key(self):
         response = self.client.get('/api/external/accounts')
@@ -629,6 +1055,38 @@ class ExternalAccountsApiTests(unittest.TestCase):
         payload = response.get_json()
         self.assertFalse(payload['success'])
         self.assertIn('API Key', payload['error'])
+
+    def test_external_accounts_rejects_mismatched_api_key(self):
+        response = self.client.get(
+            '/api/external/accounts',
+            headers={'X-API-Key': 'wrong-external-key'}
+        )
+
+        self.assertEqual(response.status_code, 401)
+        payload = response.get_json()
+        self.assertFalse(payload['success'])
+        self.assertEqual(payload['error'], 'API Key 无效')
+
+    def test_external_accounts_uses_constant_time_api_key_compare(self):
+        original_compare_digest = web_outlook_app.secrets.compare_digest
+
+        with patch.object(
+            web_outlook_app.secrets,
+            'compare_digest',
+            wraps=original_compare_digest,
+        ) as compare_digest_mock:
+            response = self.client.get(
+                '/api/external/accounts?group_id=1',
+                headers={'X-API-Key': ' test-external-key '}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        compare_digest_mock.assert_called_once_with(
+            'test-external-key',
+            'test-external-key',
+        )
 
     def test_internal_emails_requires_login(self):
         response = self.client.get('/api/emails/user@outlook.com?folder=inbox')
@@ -705,6 +1163,60 @@ class ExternalAccountsApiTests(unittest.TestCase):
         self.assertEqual(called_folder, 'inbox')
         self.assertEqual(called_skip, 2)
         self.assertEqual(called_top, 20)
+
+    def test_parse_non_negative_int_defaults_negative_and_invalid_values(self):
+        self.assertEqual(web_outlook_app.parse_non_negative_int('-3', 20), 0)
+        self.assertEqual(web_outlook_app.parse_non_negative_int('0', 20), 0)
+        self.assertEqual(web_outlook_app.parse_non_negative_int('abc', 20), 20)
+        self.assertEqual(web_outlook_app.parse_non_negative_int('999', 1, 50), 50)
+
+    def test_internal_emails_clamps_invalid_remote_pagination(self):
+        expected_result = {
+            'success': True,
+            'emails': [],
+            'method': 'Graph API',
+            'has_more': False,
+        }
+
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+
+        with patch.object(web_outlook_app, 'fetch_account_emails', return_value=expected_result) as fetch_mock:
+            response = self.client.get('/api/emails/user@outlook.com?folder=inbox&skip=abc&top=-3')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        called_account, called_folder, called_skip, called_top = fetch_mock.call_args.args
+        self.assertEqual(called_account['email'], 'user@outlook.com')
+        self.assertEqual(called_folder, 'inbox')
+        self.assertEqual(called_skip, 0)
+        self.assertEqual(called_top, 0)
+
+    def test_internal_emails_clamps_large_remote_top(self):
+        expected_result = {
+            'success': True,
+            'emails': [],
+            'method': 'Graph API',
+            'has_more': False,
+        }
+
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+
+        with patch.object(web_outlook_app, 'fetch_account_emails', return_value=expected_result) as fetch_mock:
+            response = self.client.get('/api/emails/user@outlook.com?folder=inbox&skip=-5&top=999')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        called_account, called_folder, called_skip, called_top = fetch_mock.call_args.args
+        self.assertEqual(called_account['email'], 'user@outlook.com')
+        self.assertEqual(called_folder, 'inbox')
+        self.assertEqual(called_skip, 0)
+        self.assertEqual(called_top, 50)
 
     def test_internal_emails_plus_address_prefers_exact_match(self):
         with self.app.app_context():
@@ -801,6 +1313,9 @@ class ExternalAccountsApiTests(unittest.TestCase):
         self.assertEqual(payload['requested_email'], 'alias+team+notice@example.com')
         self.assertEqual(payload['resolved_email'], 'user@outlook.com')
         self.assertEqual(payload['matched_alias'], 'alias+team@example.com')
+        self.assertTrue(payload['fallback_used'])
+        self.assertEqual(payload['fallback_email'], 'alias+team@example.com')
+        self.assertEqual(payload['resolved_query_email'], 'alias+team@example.com')
 
         called_account, called_folder, called_skip, called_top = fetch_mock.call_args.args
         self.assertEqual(called_account['email'], 'user@outlook.com')
@@ -988,6 +1503,102 @@ class ExternalAccountsApiTests(unittest.TestCase):
         self.assertEqual(called_skip, 0)
         self.assertEqual(called_top, 1)
 
+    def test_external_emails_clamps_invalid_remote_pagination(self):
+        expected_result = {
+            'success': True,
+            'emails': [],
+            'method': 'Graph API',
+            'has_more': False,
+        }
+
+        with patch.object(web_outlook_app, 'fetch_account_emails', return_value=expected_result) as fetch_mock:
+            response = self.client.get(
+                '/api/external/emails?email=user@outlook.com&folder=inbox&skip=bad&top=999',
+                headers={'X-API-Key': 'test-external-key'}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        called_account, called_folder, called_skip, called_top = fetch_mock.call_args.args
+        self.assertEqual(called_account['email'], 'user@outlook.com')
+        self.assertEqual(called_folder, 'inbox')
+        self.assertEqual(called_skip, 0)
+        self.assertEqual(called_top, 50)
+
+    def test_legacy_external_emails_clamps_non_numeric_and_negative_pagination(self):
+        expected_result = {
+            'success': True,
+            'emails': [],
+            'method': 'Graph API',
+            'has_more': False,
+        }
+
+        original_view = self.app.view_functions['api_external_get_emails']
+        self.app.view_functions['api_external_get_emails'] = web_outlook_app.api_key_required(
+            web_outlook_app.api_external_get_emails
+        )
+        try:
+            with patch.object(web_outlook_app, 'get_emails_graph', return_value=expected_result) as graph_mock, \
+                    patch.object(web_outlook_app, 'get_emails_imap_with_server') as imap_mock:
+                response = self.client.get(
+                    '/api/external/emails?email=user@outlook.com&folder=inbox&skip=abc&top=-3',
+                    headers={'X-API-Key': 'test-external-key'},
+                )
+        finally:
+            self.app.view_functions['api_external_get_emails'] = original_view
+
+        status_code = response.status_code
+        self.assertNotEqual(status_code, 500)
+        self.assertEqual(status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['method'], 'Graph API')
+        self.assertIn('emails', payload)
+        self.assertIn('has_more', payload)
+        imap_mock.assert_not_called()
+
+        graph_args = graph_mock.call_args.args
+        self.assertEqual(graph_args[0], '24d9a0ed-8787-4584-883c-2fd79308940a')
+        self.assertEqual(graph_args[2], 'inbox')
+        self.assertEqual(graph_args[3], 0)
+        self.assertEqual(graph_args[4], 0)
+
+    def test_legacy_external_emails_keeps_valid_pagination_contract(self):
+        graph_result = {
+            'success': True,
+            'emails': [
+                {'id': 'legacy-1'},
+                {'id': 'legacy-2'},
+            ],
+        }
+
+        original_view = self.app.view_functions['api_external_get_emails']
+        self.app.view_functions['api_external_get_emails'] = web_outlook_app.api_key_required(
+            web_outlook_app.api_external_get_emails
+        )
+        try:
+            with patch.object(web_outlook_app, 'get_emails_graph', return_value=graph_result) as graph_mock:
+                response = self.client.get(
+                    '/api/external/emails?email=user@outlook.com&folder=inbox&skip=2&top=3',
+                    headers={'X-API-Key': 'test-external-key'},
+                )
+        finally:
+            self.app.view_functions['api_external_get_emails'] = original_view
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['method'], 'Graph API')
+        self.assertFalse(payload['has_more'])
+        self.assertEqual([item['id'] for item in payload['emails']], ['legacy-1', 'legacy-2'])
+
+        graph_args = graph_mock.call_args.args
+        self.assertEqual(graph_args[2], 'inbox')
+        self.assertEqual(graph_args[3], 2)
+        self.assertEqual(graph_args[4], 3)
+
     def test_external_emails_plus_address_falls_back_to_alias_with_plus(self):
         with self.app.app_context():
             account = web_outlook_app.get_account_by_email('user@outlook.com')
@@ -1020,6 +1631,9 @@ class ExternalAccountsApiTests(unittest.TestCase):
         self.assertEqual(payload['requested_email'], 'alias+team+notice@example.com')
         self.assertEqual(payload['resolved_email'], 'user@outlook.com')
         self.assertEqual(payload['matched_alias'], 'alias+team@example.com')
+        self.assertTrue(payload['fallback_used'])
+        self.assertEqual(payload['fallback_email'], 'alias+team@example.com')
+        self.assertEqual(payload['resolved_query_email'], 'alias+team@example.com')
 
         called_account, called_folder, called_skip, called_top = fetch_mock.call_args.args
         self.assertEqual(called_account['email'], 'user@outlook.com')
@@ -1027,6 +1641,176 @@ class ExternalAccountsApiTests(unittest.TestCase):
         self.assertEqual(called_folder, 'inbox')
         self.assertEqual(called_skip, 0)
         self.assertEqual(called_top, 1)
+
+    def test_external_emails_gmail_suffix_falls_back_to_googlemail_account(self):
+        with self.app.app_context():
+            added = web_outlook_app.add_account(
+                'person@googlemail.com',
+                'password123',
+                '24d9a0ed-8787-4584-883c-2fd79308940b',
+                '0.AXEA_googlemail_refresh',
+                group_id=1,
+                remark='googlemail account',
+            )
+            self.assertTrue(added)
+
+        expected_result = {
+            'success': True,
+            'emails': [{'id': 'gmail-fallback', 'folder': 'inbox', 'date': '2026-01-05T00:00:00Z'}],
+            'method': 'Graph API',
+            'has_more': False,
+        }
+
+        with patch.object(web_outlook_app, 'fetch_account_emails', return_value=expected_result) as fetch_mock:
+            response = self.client.get(
+                '/api/external/emails?email=person@gmail.com&folder=inbox&top=1',
+                headers={'X-API-Key': 'test-external-key'}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['requested_email'], 'person@gmail.com')
+        self.assertEqual(payload['resolved_email'], 'person@googlemail.com')
+        self.assertTrue(payload['fallback_used'])
+        self.assertEqual(payload['fallback_email'], 'person@googlemail.com')
+        self.assertEqual(payload['resolved_query_email'], 'person@googlemail.com')
+
+        called_account = fetch_mock.call_args.args[0]
+        self.assertEqual(called_account['email'], 'person@googlemail.com')
+
+    def test_cloudflare_global_messages_lists_without_address_filter(self):
+        raw_message = (
+            "From: Sender <sender@example.com>\r\n"
+            "To: target@example.com\r\n"
+            "Subject: Cloudflare code\r\n"
+            "Date: Tue, 14 Apr 2026 08:20:50 +0000\r\n"
+            "\r\n"
+            "Your code is 123456"
+        )
+
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        channel_id = self.create_cloudflare_channel()
+
+        with patch.object(web_outlook_app, 'cloudflare_get_admin_messages', return_value={
+            'success': True,
+            'messages': [{
+                'id': 123,
+                'address': 'target@example.com',
+                'source': 'sender@example.com',
+                'raw': raw_message,
+                'created_at': '2026-04-14T08:20:50Z',
+            }],
+            'count': 1,
+        }) as cloudflare_mock:
+            response = self.client.get(f'/api/cloudflare/messages?channel_id={channel_id}&limit=200&offset=0')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['limit'], 100)
+        self.assertEqual(payload['queried_email'], '')
+        self.assertFalse(payload['fallback_used'])
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload['emails'][0]['to'], 'target@example.com')
+        self.assertEqual(payload['emails'][0]['subject'], 'Cloudflare code')
+        self.assertEqual(cloudflare_mock.call_args.kwargs['limit'], 100)
+        self.assertEqual(cloudflare_mock.call_args.kwargs['offset'], 0)
+        self.assertEqual(cloudflare_mock.call_args.kwargs['address'], '')
+        self.assertEqual(cloudflare_mock.call_args.kwargs['channel']['id'], channel_id)
+
+    def test_cloudflare_global_messages_falls_back_between_gmail_suffixes(self):
+        raw_message = (
+            "From: Sender <sender@example.com>\r\n"
+            "To: user@googlemail.com\r\n"
+            "Subject: Googlemail code\r\n"
+            "Date: Tue, 14 Apr 2026 08:20:50 +0000\r\n"
+            "\r\n"
+            "Your code is 654321"
+        )
+
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        channel_id = self.create_cloudflare_channel()
+
+        with patch.object(web_outlook_app, 'cloudflare_get_admin_messages', side_effect=[
+            {'success': True, 'messages': [], 'count': 0},
+            {
+                'success': True,
+                'messages': [{
+                    'id': 456,
+                    'address': 'user@googlemail.com',
+                    'source': 'sender@example.com',
+                    'raw': raw_message,
+                    'created_at': '2026-04-14T08:20:50Z',
+                }],
+                'count': 1,
+            },
+        ]) as cloudflare_mock:
+            response = self.client.get(
+                f'/api/cloudflare/messages?channel_id={channel_id}&address=user@gmail.com&limit=20&offset=0'
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['requested_email'], 'user@gmail.com')
+        self.assertEqual(payload['queried_email'], 'user@googlemail.com')
+        self.assertTrue(payload['fallback_used'])
+        self.assertTrue(payload['fallback_attempted'])
+        self.assertEqual(payload['emails'][0]['to'], 'user@googlemail.com')
+        self.assertEqual(
+            [call.kwargs['address'] for call in cloudflare_mock.call_args_list],
+            ['user@gmail.com', 'user@googlemail.com']
+        )
+        self.assertEqual(
+            [call.kwargs['channel']['id'] for call in cloudflare_mock.call_args_list],
+            [channel_id, channel_id]
+        )
+
+    def test_cloudflare_global_messages_do_not_write_temp_tables(self):
+        raw_message = (
+            "From: Sender <sender@example.com>\r\n"
+            "To: imported-nowhere@example.com\r\n"
+            "Subject: No local temp mailbox\r\n"
+            "\r\n"
+            "Body"
+        )
+
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM temp_email_tags')
+            db.execute('DELETE FROM temp_email_messages')
+            db.execute('DELETE FROM temp_emails')
+            db.commit()
+
+        with self.client.session_transaction() as session:
+            session['logged_in'] = True
+        channel_id = self.create_cloudflare_channel()
+
+        with patch.object(web_outlook_app, 'cloudflare_get_admin_messages', return_value={
+            'success': True,
+            'messages': [{
+                'id': 789,
+                'address': 'imported-nowhere@example.com',
+                'raw': raw_message,
+            }],
+            'count': 1,
+        }):
+            response = self.client.get(f'/api/cloudflare/messages?channel_id={channel_id}')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['emails'][0]['to'], 'imported-nowhere@example.com')
+
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            temp_email_count = db.execute('SELECT COUNT(*) AS count FROM temp_emails').fetchone()['count']
+            temp_message_count = db.execute('SELECT COUNT(*) AS count FROM temp_email_messages').fetchone()['count']
+        self.assertEqual(temp_email_count, 0)
+        self.assertEqual(temp_message_count, 0)
 
 
 class BatchForwardingApiTests(unittest.TestCase):
@@ -1224,7 +2008,7 @@ class AssetRenderingTests(unittest.TestCase):
         html = response.get_data(as_text=True)
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn('href="/assets/index.css"', html)
+        self.assertRegex(html, r'href="/assets/index\.css\?v=[0-9a-f]{16}"')
         self.assertNotIn('href="/static/index.css"', html)
 
     def test_bundled_stylesheet_contains_combined_css_without_imports(self):
@@ -1340,6 +2124,355 @@ class RefreshTokenProxyFallbackTests(unittest.TestCase):
         self.assertIsNotNone(log_row)
         self.assertEqual(log_row['status'], 'success')
         self.assertIsNone(log_row['error_message'])
+
+    def test_account_proxy_config_overrides_group_proxy(self):
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute(
+                '''
+                UPDATE accounts
+                SET proxy_url = ?,
+                    fallback_proxy_url_1 = ?,
+                    fallback_proxy_url_2 = ?
+                WHERE id = ?
+                ''',
+                (
+                    'http://account-primary:7890',
+                    'socks5://account-fallback:1080',
+                    'direct',
+                    self.account_id,
+                ),
+            )
+            db.commit()
+
+            account = web_outlook_app.get_account_by_id(self.account_id)
+            self.assertEqual(web_outlook_app.get_account_proxy_url(account), 'http://account-primary:7890')
+            self.assertEqual(
+                web_outlook_app.get_account_proxy_failover_urls(account),
+                ['socks5://account-fallback:1080', 'direct'],
+            )
+
+            db.execute(
+                '''
+                UPDATE accounts
+                SET proxy_url = '',
+                    fallback_proxy_url_1 = '',
+                    fallback_proxy_url_2 = ''
+                WHERE id = ?
+                ''',
+                (self.account_id,),
+            )
+            db.commit()
+
+            inherited_account = web_outlook_app.get_account_by_id(self.account_id)
+            self.assertEqual(web_outlook_app.get_account_proxy_url(inherited_account), 'socks5://127.0.0.1:1080')
+            self.assertEqual(
+                web_outlook_app.get_account_proxy_failover_urls(inherited_account),
+                ['http://127.0.0.1:7891', 'direct'],
+            )
+
+    def test_account_api_persists_proxy_fields(self):
+        response = self.client.put(
+            f'/api/accounts/{self.account_id}',
+            json={
+                'email': 'proxy-refresh@outlook.com',
+                'password': 'password123',
+                'client_id': '24d9a0ed-8787-4584-883c-2fd79308940a',
+                'refresh_token': '0.AXEA_refresh',
+                'group_id': self.group_id,
+                'remark': '代理刷新测试账号',
+                'status': 'active',
+                'account_type': 'outlook',
+                'provider': 'outlook',
+                'forward_enabled': False,
+                'proxy_url': 'socks5://account-api:1080',
+                'fallback_proxy_url_1': 'http://account-api-fallback:7890',
+                'fallback_proxy_url_2': '直连',
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        response = self.client.get(f'/api/accounts/{self.account_id}')
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['account']['proxy_url'], 'socks5://account-api:1080')
+        self.assertEqual(payload['account']['fallback_proxy_url_1'], 'http://account-api-fallback:7890')
+        self.assertEqual(payload['account']['fallback_proxy_url_2'], '直连')
+        self.assertTrue(payload['account']['proxy_override_enabled'])
+
+        response = self.client.put(
+            f'/api/accounts/{self.account_id}',
+            json={
+                'email': 'proxy-refresh@outlook.com',
+                'password': 'password123',
+                'client_id': '24d9a0ed-8787-4584-883c-2fd79308940a',
+                'refresh_token': '0.AXEA_refresh',
+                'group_id': self.group_id,
+                'remark': '代理刷新测试账号-未传代理字段',
+                'status': 'active',
+                'account_type': 'outlook',
+                'provider': 'outlook',
+                'forward_enabled': False,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        response = self.client.get(f'/api/accounts/{self.account_id}')
+        payload = response.get_json()
+        self.assertEqual(payload['account']['proxy_url'], 'socks5://account-api:1080')
+        self.assertEqual(payload['account']['fallback_proxy_url_1'], 'http://account-api-fallback:7890')
+        self.assertEqual(payload['account']['fallback_proxy_url_2'], '直连')
+
+    def test_batch_update_account_proxy_sets_and_clears_override(self):
+        with self.app.app_context():
+            added = web_outlook_app.add_account(
+                'proxy-refresh-batch@outlook.com',
+                'password123',
+                '24d9a0ed-8787-4584-883c-2fd79308940a',
+                '0.AXEA_refresh_batch',
+                group_id=self.group_id,
+            )
+            self.assertTrue(added)
+            second_account = web_outlook_app.get_account_by_email('proxy-refresh-batch@outlook.com')
+            self.assertIsNotNone(second_account)
+            second_account_id = second_account['id']
+
+        response = self.client.post(
+            '/api/accounts/batch-update-proxy',
+            json={
+                'account_ids': [self.account_id, second_account_id],
+                'proxy_url': 'http://batch-primary:7890',
+                'fallback_proxy_url_1': 'socks5://batch-fallback:1080',
+                'fallback_proxy_url_2': 'direct',
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['updated_count'], 2)
+
+        with self.app.app_context():
+            first_account = web_outlook_app.get_account_by_id(self.account_id)
+            second_account = web_outlook_app.get_account_by_id(second_account_id)
+            for account in (first_account, second_account):
+                self.assertEqual(web_outlook_app.get_account_proxy_url(account), 'http://batch-primary:7890')
+                self.assertEqual(
+                    web_outlook_app.get_account_proxy_failover_urls(account),
+                    ['socks5://batch-fallback:1080', 'direct'],
+                )
+
+        response = self.client.post(
+            '/api/accounts/batch-update-proxy',
+            json={
+                'account_ids': [self.account_id, second_account_id],
+                'proxy_url': '',
+                'fallback_proxy_url_1': '',
+                'fallback_proxy_url_2': '',
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['updated_count'], 2)
+
+        with self.app.app_context():
+            first_account = web_outlook_app.get_account_by_id(self.account_id)
+            second_account = web_outlook_app.get_account_by_id(second_account_id)
+            for account in (first_account, second_account):
+                self.assertFalse(web_outlook_app.account_has_proxy_override(account))
+                self.assertEqual(web_outlook_app.get_account_proxy_url(account), 'socks5://127.0.0.1:1080')
+
+    def test_refresh_account_uses_delegated_graph_scope_before_default_scope(self):
+        class FakeResponse:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {'access_token': 'access-token'}
+
+        with patch.object(web_outlook_app.requests, 'request', return_value=FakeResponse()) as mocked_request:
+            response = self.client.post(f'/api/accounts/{self.account_id}/refresh')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        request_data = mocked_request.call_args.kwargs['data']
+        self.assertIn('https://graph.microsoft.com/Mail.Read', request_data['scope'])
+        self.assertIn('https://graph.microsoft.com/Mail.ReadWrite', request_data['scope'])
+        self.assertIn('offline_access', request_data['scope'])
+        self.assertNotEqual(request_data['scope'], 'https://graph.microsoft.com/.default')
+
+    def test_refresh_account_falls_back_to_original_scope_after_aadsts90023(self):
+        class FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        no_permissions_response = FakeResponse(400, {
+            'error': 'invalid_request',
+            'error_description': 'AADSTS90023: No applicable permissions were found for this user.',
+        })
+        success_response = FakeResponse(200, {
+            'access_token': 'access-token',
+            'refresh_token': 'M.C556_SN1.0.U.rotated',
+        })
+
+        with patch.object(
+            web_outlook_app.requests,
+            'request',
+            side_effect=[
+                no_permissions_response,
+                no_permissions_response,
+                no_permissions_response,
+                success_response,
+            ],
+        ) as mocked_request:
+            response = self.client.post(f'/api/accounts/{self.account_id}/refresh')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        request_data = [call.kwargs['data'] for call in mocked_request.call_args_list]
+        self.assertIn('scope', request_data[0])
+        self.assertIn('scope', request_data[1])
+        self.assertEqual(request_data[2]['scope'], 'https://graph.microsoft.com/.default')
+        self.assertNotIn('scope', request_data[3])
+
+        with self.app.app_context():
+            refreshed = web_outlook_app.get_account_by_id(self.account_id)
+
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(refreshed['refresh_token'], 'M.C556_SN1.0.U.rotated')
+
+    def test_refresh_account_falls_back_to_default_scope_after_aadsts70000(self):
+        class FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        unauthorized_scope_response = FakeResponse(400, {
+            'error': 'invalid_grant',
+            'error_description': (
+                'AADSTS70000: The request was denied because one or more scopes requested '
+                'are unauthorized or expired. The user must first sign in and grant the '
+                'client application access to the requested scope.'
+            ),
+        })
+        success_response = FakeResponse(200, {
+            'access_token': 'access-token',
+            'refresh_token': 'M.C556_SN1.0.U.default-rotated',
+        })
+
+        with patch.object(
+            web_outlook_app.requests,
+            'request',
+            side_effect=[
+                unauthorized_scope_response,
+                unauthorized_scope_response,
+                success_response,
+            ],
+        ) as mocked_request:
+            response = self.client.post(f'/api/accounts/{self.account_id}/refresh')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        request_data = [call.kwargs['data'] for call in mocked_request.call_args_list]
+        self.assertIn('https://graph.microsoft.com/Mail.ReadWrite', request_data[0]['scope'])
+        self.assertNotIn('https://graph.microsoft.com/Mail.ReadWrite', request_data[1]['scope'])
+        self.assertEqual(request_data[2]['scope'], 'https://graph.microsoft.com/.default')
+
+        with self.app.app_context():
+            refreshed = web_outlook_app.get_account_by_id(self.account_id)
+
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(refreshed['refresh_token'], 'M.C556_SN1.0.U.default-rotated')
+
+    def test_refresh_account_falls_back_to_imap_after_graph_refresh_fails(self):
+        class FakeResponse:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        graph_failure = FakeResponse(400, {
+            'error': 'invalid_grant',
+            'error_description': (
+                'AADSTS70000: The request was denied because one or more scopes requested '
+                'are unauthorized or expired.'
+            ),
+        })
+        imap_success = FakeResponse(200, {
+            'access_token': 'imap-access-token',
+            'refresh_token': 'M.C556_SN1.0.U.imap-rotated',
+        })
+
+        with patch.object(
+            web_outlook_app.requests,
+            'request',
+            side_effect=[
+                graph_failure,
+                graph_failure,
+                graph_failure,
+                graph_failure,
+                imap_success,
+            ],
+        ) as mocked_request:
+            response = self.client.post(f'/api/accounts/{self.account_id}/refresh')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        request_urls = [call.args[1] for call in mocked_request.call_args_list]
+        self.assertEqual(request_urls[:4], [web_outlook_app.TOKEN_URL_GRAPH] * 4)
+        self.assertEqual(request_urls[4], web_outlook_app.TOKEN_URL_IMAP)
+
+        imap_request_data = mocked_request.call_args_list[4].kwargs['data']
+        self.assertEqual(imap_request_data['scope'], web_outlook_app.IMAP_TOKEN_SCOPE)
+
+        with self.app.app_context():
+            refreshed = web_outlook_app.get_account_by_id(self.account_id)
+
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(refreshed['refresh_token'], 'M.C556_SN1.0.U.imap-rotated')
+
+    def test_graph_access_token_uses_delegated_scope_before_default_scope(self):
+        class FakeResponse:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {'access_token': 'access-token'}
+
+        with patch.object(web_outlook_app.requests, 'request', return_value=FakeResponse()) as mocked_request:
+            result = web_outlook_app.get_access_token_graph_result('client-id', 'refresh-token')
+
+        self.assertTrue(result['success'])
+        self.assertEqual(result['access_token'], 'access-token')
+        request_data = mocked_request.call_args.kwargs['data']
+        self.assertIn('https://graph.microsoft.com/Mail.Read', request_data['scope'])
+        self.assertIn('https://graph.microsoft.com/Mail.ReadWrite', request_data['scope'])
+        self.assertNotEqual(request_data['scope'], 'https://graph.microsoft.com/.default')
 
     def test_refresh_account_persists_rotated_refresh_token(self):
         class FakeResponse:
@@ -1782,6 +2915,136 @@ class RefreshTokenProxyFallbackTests(unittest.TestCase):
         self.assertEqual(payload['stats']['last_refresh_status'], 'partial_failed')
         self.assertEqual(payload['stats']['last_refresh_time'], '2026-04-27 11:30:00')
 
+    def test_refresh_status_list_uses_page_and_page_size_parameters(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.add_account(
+                'refresh-page-a@example.com',
+                'password123',
+                'client-id-page-a',
+                'refresh-token-page-a',
+                group_id=self.group_id,
+                forward_enabled=False,
+            ))
+            self.assertTrue(web_outlook_app.add_account(
+                'refresh-page-b@example.com',
+                'password123',
+                'client-id-page-b',
+                'refresh-token-page-b',
+                group_id=self.group_id,
+                forward_enabled=False,
+            ))
+            web_outlook_app.get_db().commit()
+
+        first_response = self.client.get('/api/accounts/refresh-status-list?page=1&page_size=1')
+        second_response = self.client.get('/api/accounts/refresh-status-list?page=2&page_size=1')
+        clamped_response = self.client.get('/api/accounts/refresh-status-list?page=0&page_size=20000')
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(clamped_response.status_code, 200)
+
+        first_payload = first_response.get_json()
+        second_payload = second_response.get_json()
+        clamped_payload = clamped_response.get_json()
+
+        self.assertTrue(first_payload['success'])
+        self.assertEqual(first_payload['page'], 1)
+        self.assertEqual(first_payload['page_size'], 1)
+        self.assertEqual(len(first_payload['items']), 1)
+        self.assertGreaterEqual(first_payload['total'], 3)
+
+        self.assertTrue(second_payload['success'])
+        self.assertEqual(second_payload['page'], 2)
+        self.assertEqual(second_payload['page_size'], 1)
+        self.assertEqual(len(second_payload['items']), 1)
+        self.assertNotEqual(first_payload['items'][0]['id'], second_payload['items'][0]['id'])
+
+        self.assertTrue(clamped_payload['success'])
+        self.assertEqual(clamped_payload['page'], 1)
+        self.assertEqual(clamped_payload['page_size'], 10000)
+
+    def test_refresh_status_search_escapes_like_literals(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.add_account(
+                'literal-percent@example.com',
+                'password123',
+                'client-id-percent',
+                'refresh-token-percent',
+                group_id=self.group_id,
+                remark='literal 100% ready',
+                forward_enabled=False,
+            ))
+            self.assertTrue(web_outlook_app.add_account(
+                'literal-underscore@example.com',
+                'password123',
+                'client-id-underscore',
+                'refresh-token-underscore',
+                group_id=self.group_id,
+                remark='literal under_score ready',
+                forward_enabled=False,
+            ))
+            db = web_outlook_app.get_db()
+            db.execute(
+                """
+                UPDATE accounts
+                SET remark = 'literal 100X ready', email = 'proxy-refresh-renamed@example.com'
+                WHERE email = ?
+                """,
+                ('proxy-refresh@outlook.com',),
+            )
+            db.commit()
+
+            percent_payload = web_outlook_app.query_refreshable_accounts(search='100%', page=1, page_size=20)
+            underscore_payload = web_outlook_app.query_refreshable_accounts(search='under_score', page=1, page_size=20)
+            ordinary_payload = web_outlook_app.query_refreshable_accounts(search='literal', page=1, page_size=20)
+
+        self.assertEqual([item['email'] for item in percent_payload['items']], ['literal-percent@example.com'])
+        self.assertEqual([item['email'] for item in underscore_payload['items']], ['literal-underscore@example.com'])
+        self.assertIn('literal-percent@example.com', [item['email'] for item in ordinary_payload['items']])
+        self.assertIn('literal-underscore@example.com', [item['email'] for item in ordinary_payload['items']])
+
+    def test_refresh_status_list_loads_account_tags_in_one_batch(self):
+        with self.app.app_context():
+            tag_id = web_outlook_app.add_tag('刷新标签', '#336699')
+            self.assertIsNotNone(tag_id)
+            self.assertTrue(web_outlook_app.add_account(
+                'tagged-refresh@example.com',
+                'password123',
+                'client-id-tagged',
+                'refresh-token-tagged',
+                group_id=self.group_id,
+                remark='带标签刷新账号',
+                forward_enabled=False,
+            ))
+            tagged_account = web_outlook_app.get_account_by_email('tagged-refresh@example.com')
+            self.assertIsNotNone(tagged_account)
+            self.assertTrue(web_outlook_app.add_account_tag(tagged_account['id'], tag_id))
+            alias_ok, cleaned_aliases, alias_errors = web_outlook_app.replace_account_aliases(
+                tagged_account['id'],
+                tagged_account['email'],
+                ['tagged-refresh-alias@example.com'],
+            )
+            self.assertTrue(alias_ok, alias_errors)
+            self.assertEqual(cleaned_aliases, ['tagged-refresh-alias@example.com'])
+            web_outlook_app.get_db().commit()
+
+        with self.app.app_context():
+            with patch.object(web_outlook_app, 'get_account_tags', side_effect=AssertionError('unexpected per-account tag load')):
+                payload = web_outlook_app.query_refreshable_accounts(search='refresh', page=1, page_size=20)
+
+        tagged_items = [item for item in payload['items'] if item['email'] == 'tagged-refresh@example.com']
+        self.assertEqual(len(tagged_items), 1)
+        tagged_item = tagged_items[0]
+        self.assertEqual([tag['name'] for tag in tagged_item['tags']], ['刷新标签'])
+        self.assertEqual(tagged_item['aliases'], ['tagged-refresh-alias@example.com'])
+        self.assertEqual(tagged_item['alias_count'], 1)
+        self.assertEqual(tagged_item['account_type'], 'outlook')
+        self.assertEqual(tagged_item['provider'], 'outlook')
+        self.assertFalse(tagged_item['forward_enabled'])
+        self.assertEqual(tagged_item['group_id'], self.group_id)
+        self.assertEqual(tagged_item['group_name'], '代理刷新组')
+        self.assertEqual(tagged_item['group_color'], '#225588')
+
     def test_group_api_persists_proxy_failover_fields(self):
         response = self.client.put(
             f'/api/groups/{self.group_id}',
@@ -1993,6 +3256,64 @@ class AppTimezoneSettingsTests(unittest.TestCase):
         self.assertTrue(payload['success'])
         self.assertEqual(payload['settings']['forward_account_delay_seconds'], '7')
 
+    def test_settings_api_persists_forward_latency_controls(self):
+        response = self.client.put(
+            '/api/settings',
+            json={
+                'forward_check_interval_seconds': 20,
+                'forward_execution_mode': 'parallel',
+                'forward_parallel_workers': 3,
+                'forward_account_delay_seconds': 9,
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        response = self.client.get('/api/settings')
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['settings']['forward_check_interval_seconds'], '20')
+        self.assertEqual(payload['settings']['forward_execution_mode'], 'parallel')
+        self.assertEqual(payload['settings']['forward_parallel_workers'], '3')
+        self.assertEqual(payload['settings']['forward_account_delay_seconds'], '0')
+
+    def test_settings_api_legacy_forward_minutes_updates_seconds(self):
+        response = self.client.put(
+            '/api/settings',
+            json={'forward_check_interval_minutes': 2}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+
+        response = self.client.get('/api/settings')
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['settings']['forward_check_interval_seconds'], '120')
+
+    def test_settings_api_rejects_invalid_forward_latency_controls(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.set_setting('forward_check_interval_seconds', '300'))
+
+        response = self.client.put(
+            '/api/settings',
+            json={'forward_check_interval_seconds': 10}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertFalse(payload['success'])
+        self.assertIn('转发轮询间隔必须在 20-3600 秒之间', payload['error'])
+
+        response = self.client.get('/api/settings')
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['settings']['forward_check_interval_seconds'], '300')
+
     def test_validate_cron_uses_requested_timezone(self):
         response = self.client.post(
             '/api/settings/validate-cron',
@@ -2027,6 +3348,8 @@ class MultiChannelForwardingTests(unittest.TestCase):
             db.commit()
 
             self.assertTrue(web_outlook_app.set_setting('forward_channels', 'smtp,telegram'))
+            self.assertTrue(web_outlook_app.set_setting('forward_execution_mode', 'serial'))
+            self.assertTrue(web_outlook_app.set_setting('forward_parallel_workers', '4'))
             self.assertTrue(web_outlook_app.set_setting('email_forward_recipient', 'main@example.com'))
             self.assertTrue(web_outlook_app.set_setting('smtp_host', 'smtp.example.com'))
             self.assertTrue(web_outlook_app.set_setting_encrypted('telegram_bot_token', '123456:abcdef'))
@@ -2135,6 +3458,87 @@ class MultiChannelForwardingTests(unittest.TestCase):
         self.assertEqual(email_mock.call_count, 0)
         self.assertEqual(tg_mock.call_count, 1)
 
+    def test_outlook_keyword_filter_matches_graph_detail_body(self):
+        account = {
+            'email': 'graph-forward@example.com',
+            'account_type': 'outlook',
+            'client_id': 'client-id',
+            'refresh_token': 'refresh-token',
+        }
+        item = {
+            'id': 'graph-message-1',
+            'folder': 'inbox',
+            'subject': 'regular subject',
+            'from': 'sender@example.com',
+            'body_preview': 'metadata preview without token',
+        }
+        detail = {
+            'body': {
+                'contentType': 'html',
+                'content': '<p>The Graph detail body contains unique-keyword-token.</p>',
+            }
+        }
+
+        with patch.object(web_outlook_app, 'get_account_proxy_url', return_value=''):
+            with patch.object(web_outlook_app, 'get_account_proxy_failover_urls', return_value=[]):
+                with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=detail) as detail_mock:
+                    try:
+                        matched = web_outlook_app.email_matches_filters(
+                            account, item, keyword='unique-keyword-token'
+                        )
+                    except UnboundLocalError as exc:
+                        self.fail(f'Graph keyword body lookup raised UnboundLocalError: {exc}')
+
+        self.assertTrue(matched)
+        detail_mock.assert_called_once_with(
+            'client-id',
+            'refresh-token',
+            'graph-message-1',
+            '',
+            [],
+        )
+
+    def test_outlook_keyword_filter_matches_oauth_imap_detail_body_for_imap_ids(self):
+        account = {
+            'email': 'imap-forward@example.com',
+            'account_type': 'outlook',
+            'client_id': 'client-id',
+            'refresh_token': 'refresh-token',
+        }
+        item = {
+            'id': '42',
+            'id_mode': 'uid',
+            'folder': 'inbox',
+            'subject': 'regular subject',
+            'from': 'sender@example.com',
+            'body_preview': 'metadata preview without token',
+        }
+        detail = {
+            'body': '<p>The IMAP detail body contains unique-imap-token.</p>',
+            'body_type': 'html',
+        }
+
+        with patch.object(web_outlook_app, 'get_account_proxy_url', return_value='proxy-url'):
+            with patch.object(web_outlook_app, 'get_account_proxy_failover_urls', return_value=['fallback-proxy']):
+                with patch.object(web_outlook_app, 'get_email_detail_imap', return_value=detail) as imap_detail_mock:
+                    with patch.object(web_outlook_app, 'get_email_detail_graph') as graph_detail_mock:
+                        matched = web_outlook_app.email_matches_filters(
+                            account, item, keyword='unique-imap-token'
+                        )
+
+        self.assertTrue(matched)
+        imap_detail_mock.assert_called_once_with(
+            'imap-forward@example.com',
+            'client-id',
+            'refresh-token',
+            '42',
+            'inbox',
+            'proxy-url',
+            ['fallback-proxy'],
+            'uid',
+        )
+        graph_detail_mock.assert_not_called()
+
     def test_process_forwarding_job_waits_between_accounts(self):
         with self.app.app_context():
             self.assertTrue(web_outlook_app.set_setting('forward_account_delay_seconds', '3'))
@@ -2159,6 +3563,87 @@ class MultiChannelForwardingTests(unittest.TestCase):
 
         self.assertEqual(candidates_mock.call_count, 2)
         sleep_mock.assert_called_once_with(3)
+
+    def test_process_forwarding_job_skips_when_run_lock_is_active(self):
+        self.assertTrue(web_outlook_app.forwarding_run_lock.acquire(blocking=False))
+        try:
+            with patch.object(web_outlook_app, 'fetch_forward_candidates') as candidates_mock:
+                result = web_outlook_app.process_forwarding_job()
+        finally:
+            web_outlook_app.forwarding_run_lock.release()
+
+        self.assertTrue(result['skipped'])
+        self.assertEqual(result['reason'], 'already_running')
+        candidates_mock.assert_not_called()
+
+    def test_parallel_forwarding_allows_other_accounts_while_one_is_slow(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.set_setting('forward_execution_mode', 'parallel'))
+            self.assertTrue(web_outlook_app.set_setting('forward_parallel_workers', '2'))
+            self.assertTrue(web_outlook_app.add_account(
+                'parallel-second@example.com',
+                'password456',
+                'client-id-2',
+                'refresh-token-2',
+                group_id=1,
+                forward_enabled=True
+            ))
+            db = web_outlook_app.get_db()
+            db.execute(
+                'UPDATE accounts SET forward_last_checked_at = NULL WHERE email = ?',
+                ('parallel-second@example.com',),
+            )
+            db.commit()
+
+        first_started = threading.Event()
+        second_processed = threading.Event()
+        first_wait = {'released_by_second': False}
+
+        def fetch_candidates(account, _top=20, _folder='inbox'):
+            if account.get('email') == 'multi-channel@example.com':
+                first_started.set()
+                first_wait['released_by_second'] = second_processed.wait(timeout=0.5)
+                return {'success': True, 'emails': [], 'error': ''}
+            if account.get('email') == 'parallel-second@example.com':
+                first_started.wait(timeout=0.5)
+                second_processed.set()
+                return {'success': True, 'emails': [], 'error': ''}
+            return {'success': True, 'emails': [], 'error': ''}
+
+        with patch.object(web_outlook_app, 'fetch_forward_candidates', side_effect=fetch_candidates):
+            result = web_outlook_app.process_forwarding_job()
+
+        self.assertTrue(result['success'])
+        self.assertEqual(result['processed_count'], 2)
+        self.assertTrue(first_wait['released_by_second'])
+
+    def test_parallel_forwarding_ignores_account_delay_seconds(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.set_setting('forward_execution_mode', 'parallel'))
+            self.assertTrue(web_outlook_app.set_setting('forward_parallel_workers', '2'))
+            self.assertTrue(web_outlook_app.set_setting('forward_account_delay_seconds', '3'))
+            self.assertTrue(web_outlook_app.add_account(
+                'parallel-delay-second@example.com',
+                'password456',
+                'client-id-2',
+                'refresh-token-2',
+                group_id=1,
+                forward_enabled=True
+            ))
+            db = web_outlook_app.get_db()
+            db.execute(
+                'UPDATE accounts SET forward_last_checked_at = NULL WHERE email = ?',
+                ('parallel-delay-second@example.com',),
+            )
+            db.commit()
+
+        with patch.object(web_outlook_app, 'fetch_forward_candidates', return_value={'success': True, 'emails': [], 'error': ''}) as candidates_mock:
+            with patch.object(web_outlook_app.time, 'sleep') as sleep_mock:
+                result = web_outlook_app.process_forwarding_job()
+
+        self.assertTrue(result['success'])
+        self.assertEqual(candidates_mock.call_count, 2)
+        sleep_mock.assert_not_called()
 
     def test_extract_message_attachments_returns_metadata_and_content(self):
         message = EmailMessage()

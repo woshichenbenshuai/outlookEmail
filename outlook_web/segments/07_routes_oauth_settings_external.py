@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import os
+import sqlite3
+import threading
+import time
+
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
     # These segmented files are executed into the shared `web_outlook_app`
@@ -10,6 +15,105 @@ if TYPE_CHECKING:
 
 
 # ==================== OAuth Token API ====================
+
+def extract_oauth_authorization_code(redirected_url: str) -> tuple[bool, str, str]:
+    """从 OAuth 回调 URL 提取授权码。"""
+    import urllib.parse
+
+    normalized_url = str(redirected_url or '').strip()
+    if not normalized_url:
+        return False, '', '请提供授权后的完整 URL'
+
+    try:
+        parsed_url = urllib.parse.urlparse(normalized_url)
+        query_params = urllib.parse.parse_qs(parsed_url.query)
+        auth_code = str(query_params['code'][0] or '').strip()
+    except (KeyError, IndexError):
+        return False, '', '无法从 URL 中提取授权码，请检查 URL 是否正确'
+
+    if not auth_code:
+        return False, '', '无法从 URL 中提取授权码，请检查 URL 是否正确'
+    return True, auth_code, ''
+
+
+def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
+    """使用授权后的回调 URL 换取 Microsoft OAuth token。"""
+    success, auth_code, error_message = extract_oauth_authorization_code(redirected_url)
+    if not success:
+        return {'success': False, 'error': error_message}
+
+    token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+    token_data = {
+        "client_id": OAUTH_CLIENT_ID,
+        "code": auth_code,
+        "redirect_uri": OAUTH_REDIRECT_URI,
+        "grant_type": "authorization_code",
+        "scope": " ".join(OAUTH_SCOPES)
+    }
+
+    try:
+        response = requests.post(token_url, data=token_data, timeout=30)
+    except Exception as e:
+        return {'success': False, 'error': f'请求失败: {sanitize_error_details(str(e))}'}
+
+    if response.status_code != 200:
+        try:
+            error_data = response.json() if response.headers.get('content-type', '').startswith('application/json') else {}
+        except Exception:
+            error_data = {}
+        error_msg = error_data.get('error_description', response.text)
+        return {'success': False, 'error': f'获取令牌失败: {sanitize_error_details(error_msg)}'}
+
+    tokens = response.json()
+    refresh_token = str(tokens.get('refresh_token') or '').strip()
+    if not refresh_token:
+        return {'success': False, 'error': '未能获取 Refresh Token'}
+
+    return {
+        'success': True,
+        'refresh_token': refresh_token,
+        'client_id': OAUTH_CLIENT_ID,
+        'token_type': tokens.get('token_type'),
+        'expires_in': tokens.get('expires_in'),
+        'scope': tokens.get('scope')
+    }
+
+
+def update_account_authorization_for_reauth(account_id: int, client_id: str, refresh_token: str, db_conn=None) -> bool:
+    """只更新已有 Outlook 账号的授权字段，并清理旧刷新失败状态。"""
+    token_value = str(refresh_token or '').strip()
+    client_id_value = str(client_id or '').strip()
+    if not token_value or not client_id_value:
+        return False
+
+    db = db_conn or get_db()
+    should_commit = db_conn is None
+    try:
+        db.execute(
+            '''
+            UPDATE accounts
+            SET client_id = ?,
+                refresh_token = ?,
+                refresh_token_updated_at = CURRENT_TIMESTAMP,
+                last_refresh_status = 'never',
+                last_refresh_error = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (client_id_value, encrypt_data(token_value), account_id)
+        )
+        if should_commit:
+            db.commit()
+        return True
+    except Exception as e:
+        if should_commit:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        print(f"更新账号重新授权信息失败: {sanitize_error_details(str(e))}")
+        return False
+
 
 @app.route('/api/oauth/auth-url', methods=['GET'])
 @login_required
@@ -40,56 +144,117 @@ def api_get_oauth_auth_url():
 @login_required
 def api_exchange_oauth_token():
     """使用授权码换取 Refresh Token"""
-    import urllib.parse
+    data = request.get_json(silent=True) or {}
+    token_result = exchange_oauth_code_for_tokens(data.get('redirected_url', ''))
+    return jsonify(token_result)
 
-    data = request.json
-    redirected_url = data.get('redirected_url', '').strip()
 
-    if not redirected_url:
-        return jsonify({'success': False, 'error': '请提供授权后的完整 URL'})
+@app.route('/api/accounts/<int:account_id>/reauthorize', methods=['POST'])
+@login_required
+def api_reauthorize_account(account_id):
+    """为已有 Outlook 账号重新授权，并立即执行一次刷新验证。"""
+    db = get_db()
+    account = db.execute(
+        '''
+        SELECT id, email, client_id, refresh_token, group_id, account_type, provider
+        FROM accounts
+        WHERE id = ?
+        ''',
+        (account_id,)
+    ).fetchone()
 
-    # 从 URL 中提取 code
-    try:
-        parsed_url = urllib.parse.urlparse(redirected_url)
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-        auth_code = query_params['code'][0]
-    except (KeyError, IndexError):
-        return jsonify({'success': False, 'error': '无法从 URL 中提取授权码，请检查 URL 是否正确'})
+    if not account:
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                "ACCOUNT_NOT_FOUND",
+                "账号不存在",
+                "NotFoundError",
+                404,
+                f"account_id={account_id}"
+            )
+        }), 404
 
-    # 使用 Code 换取 Token (Public Client 不需要 client_secret)
-    token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-    token_data = {
-        "client_id": OAUTH_CLIENT_ID,
-        "code": auth_code,
-        "redirect_uri": OAUTH_REDIRECT_URI,
-        "grant_type": "authorization_code",
-        "scope": " ".join(OAUTH_SCOPES)
-    }
+    if (account['account_type'] or 'outlook').strip().lower() == 'imap':
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                "ACCOUNT_REAUTH_UNSUPPORTED",
+                "IMAP 账号不支持重新授权",
+                "UnsupportedAccountTypeError",
+                400,
+                f"account_id={account_id}"
+            )
+        }), 400
 
-    try:
-        response = requests.post(token_url, data=token_data, timeout=30)
-    except Exception as e:
-        return jsonify({'success': False, 'error': f'请求失败: {str(e)}'})
+    data = request.get_json(silent=True) or {}
+    token_result = exchange_oauth_code_for_tokens(data.get('redirected_url', ''))
+    if not token_result.get('success'):
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                "OAUTH_EXCHANGE_FAILED",
+                "重新授权失败",
+                "OAuthExchangeError",
+                400,
+                token_result.get('error') or '未知错误'
+            )
+        }), 400
 
-    if response.status_code == 200:
-        tokens = response.json()
-        refresh_token = tokens.get('refresh_token')
+    if not update_account_authorization_for_reauth(
+        account_id,
+        token_result.get('client_id', ''),
+        token_result.get('refresh_token', ''),
+        db
+    ):
+        db.rollback()
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                "ACCOUNT_REAUTH_SAVE_FAILED",
+                "保存重新授权信息失败",
+                "DatabaseError",
+                500,
+                f"account_id={account_id}"
+            )
+        }), 500
 
-        if not refresh_token:
-            return jsonify({'success': False, 'error': '未能获取 Refresh Token'})
+    db.commit()
 
+    refreshed_account = db.execute(
+        '''
+        SELECT id, email, client_id, refresh_token, group_id, account_type, provider
+        FROM accounts
+        WHERE id = ?
+        ''',
+        (account_id,)
+    ).fetchone()
+    validation_result = refresh_outlook_account_token(refreshed_account, 'reauthorize', db_conn=db)
+    db.commit()
+
+    if validation_result.get('success'):
         return jsonify({
             'success': True,
-            'refresh_token': refresh_token,
-            'client_id': OAUTH_CLIENT_ID,
-            'token_type': tokens.get('token_type'),
-            'expires_in': tokens.get('expires_in'),
-            'scope': tokens.get('scope')
+            'message': '重新授权成功，Token 刷新验证通过',
+            'authorization_updated': True,
+            'validation': {
+                'success': True,
+                'status': 'success',
+                'message': validation_result.get('message') or 'Token 刷新成功'
+            }
         })
-    else:
-        error_data = response.json() if response.headers.get('content-type', '').startswith('application/json') else {}
-        error_msg = error_data.get('error_description', response.text)
-        return jsonify({'success': False, 'error': f'获取令牌失败: {error_msg}'})
+
+    return jsonify({
+        'success': True,
+        'message': '重新授权已保存，但自动刷新验证失败',
+        'authorization_updated': True,
+        'validation': {
+            'success': False,
+            'status': 'failed',
+            'error': validation_result.get('error_payload'),
+            'error_message': validation_result.get('error_message') or '未知错误'
+        }
+    })
 
 
 # ==================== 设置 API ====================
@@ -184,6 +349,179 @@ def build_cron_preview(cron_expr: str, time_zone: str, count: int = 5):
     }
 
 
+NORMAL_MAIL_RETENTION_TEXT_COLUMNS = (
+    'folder',
+    'provider_message_id',
+    'id_mode',
+    'subject',
+    'sender',
+    'recipients',
+    'cc',
+    'received_at',
+    'body_preview',
+    'body',
+    'body_type',
+    'attachments_json',
+    'list_cached_at',
+    'body_cached_at',
+    'last_synced_at',
+    'created_at',
+    'updated_at',
+)
+
+
+NORMAL_MAIL_RETENTION_CLEAR_STATUS_LOCK = threading.Lock()
+NORMAL_MAIL_RETENTION_CLEAR_RETRY_ATTEMPTS = 3
+NORMAL_MAIL_RETENTION_CLEAR_RETRY_DELAY_SECONDS = 0.05
+NORMAL_MAIL_RETENTION_CLEAR_STATUS = {
+    'state': 'idle',
+    'message': '普通邮箱本地缓存清理空闲',
+}
+
+
+def set_normal_mail_retention_clear_status(state: str, message: str):
+    with NORMAL_MAIL_RETENTION_CLEAR_STATUS_LOCK:
+        NORMAL_MAIL_RETENTION_CLEAR_STATUS.update({
+            'state': state,
+            'message': message,
+        })
+        return dict(NORMAL_MAIL_RETENTION_CLEAR_STATUS)
+
+
+def get_normal_mail_retention_clear_status():
+    with NORMAL_MAIL_RETENTION_CLEAR_STATUS_LOCK:
+        return dict(NORMAL_MAIL_RETENTION_CLEAR_STATUS)
+
+
+def is_sqlite_database_locked_error(exc: Exception) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and 'database is locked' in str(exc).lower()
+
+
+def clear_retained_normal_mail_cache_rows() -> int:
+    db = get_db()
+    last_error = None
+    for attempt in range(NORMAL_MAIL_RETENTION_CLEAR_RETRY_ATTEMPTS):
+        try:
+            cursor = db.execute('DELETE FROM retained_normal_mail_messages')
+            db.commit()
+            return int(cursor.rowcount if cursor.rowcount is not None else 0)
+        except sqlite3.OperationalError as exc:
+            db.rollback()
+            if not is_sqlite_database_locked_error(exc):
+                raise
+            last_error = exc
+            if attempt + 1 >= NORMAL_MAIL_RETENTION_CLEAR_RETRY_ATTEMPTS:
+                break
+            time.sleep(NORMAL_MAIL_RETENTION_CLEAR_RETRY_DELAY_SECONDS * (attempt + 1))
+    raise last_error or sqlite3.OperationalError('database is locked')
+
+
+def run_normal_mail_retention_clear_operation():
+    with app.app_context():
+        try:
+            deleted_count = clear_retained_normal_mail_cache_rows()
+        except Exception as exc:
+            set_normal_mail_retention_clear_status('failed', f'清理失败：{exc}')
+            return
+        set_normal_mail_retention_clear_status(
+            'succeeded',
+            f'已清理 {deleted_count} 封普通邮箱本地缓存邮件',
+        )
+
+
+def start_normal_mail_retention_clear_operation():
+    worker = threading.Thread(
+        target=run_normal_mail_retention_clear_operation,
+        name='normal-mail-retention-clear',
+        daemon=True,
+    )
+    with NORMAL_MAIL_RETENTION_CLEAR_STATUS_LOCK:
+        if NORMAL_MAIL_RETENTION_CLEAR_STATUS.get('state') == 'running':
+            status = dict(NORMAL_MAIL_RETENTION_CLEAR_STATUS)
+            status['already_running'] = True
+            return status
+        NORMAL_MAIL_RETENTION_CLEAR_STATUS.update({
+            'state': 'running',
+            'message': '正在清理普通邮箱本地缓存…',
+        })
+        worker.start()
+        status = dict(NORMAL_MAIL_RETENTION_CLEAR_STATUS)
+        status['already_running'] = False
+    return status
+
+
+def get_normal_mail_retention_db_file_bytes() -> int:
+    if not DATABASE or not os.path.exists(DATABASE):
+        return 0
+    return max(0, int(os.path.getsize(DATABASE)))
+
+
+NORMAL_MAIL_RETENTION_SIZE_SQL_TERMS = tuple(
+    "length(CAST(coalesce(" + column + ", '') AS BLOB))"
+    for column in NORMAL_MAIL_RETENTION_TEXT_COLUMNS
+)
+NORMAL_MAIL_RETENTION_SIZE_SQL = ' + '.join(NORMAL_MAIL_RETENTION_SIZE_SQL_TERMS)
+
+
+def get_normal_mail_retention_size_sql() -> str:
+    return NORMAL_MAIL_RETENTION_SIZE_SQL
+
+
+def get_normal_mail_retention_storage_stats():
+    db = get_db()
+    size_sql = get_normal_mail_retention_size_sql()
+    def query_retention_stats():
+        return db.execute(
+            f'''
+            SELECT
+                COUNT(*) AS saved_message_count,
+                COALESCE(SUM(CASE WHEN body_cached = 1 THEN 1 ELSE 0 END), 0)
+                    AS cached_body_count,
+                COALESCE(SUM({size_sql}), 0) AS estimated_retained_bytes
+            FROM retained_normal_mail_messages
+            '''
+        ).fetchone()
+
+    row = query_retention_stats()
+    clear_status = get_normal_mail_retention_clear_status()
+    if clear_status.get('state') == 'succeeded':
+        row = query_retention_stats()
+
+    enabled_value = normalize_bool_setting_value(
+        get_setting('normal_mail_local_retention_enabled', 'false')
+    )
+    return {
+        'enabled': enabled_value == 'true',
+        'saved_message_count': int(row['saved_message_count'] or 0),
+        'cached_body_count': int(row['cached_body_count'] or 0),
+        'estimated_retained_bytes': int(row['estimated_retained_bytes'] or 0),
+        'db_file_bytes': get_normal_mail_retention_db_file_bytes(),
+        'clear_status': clear_status,
+    }
+
+
+@app.route('/api/settings/normal-mail-retention/status', methods=['GET'])
+@login_required
+def api_get_normal_mail_retention_status():
+    """返回普通邮箱本地保留统计，供设置页展示。"""
+    return jsonify({
+        'success': True,
+        'status': get_normal_mail_retention_storage_stats(),
+    })
+
+
+@app.route('/api/settings/normal-mail-retention/clear', methods=['POST'])
+@login_required
+def api_clear_normal_mail_retention_cache():
+    """显式启动普通邮箱本地保留缓存清理。"""
+    status = start_normal_mail_retention_clear_operation()
+    return jsonify({
+        'success': True,
+        'status': status,
+        'already_running': bool(status.get('already_running', False)),
+    })
+
+
 @app.route('/api/settings/validate-cron', methods=['POST'])
 @login_required
 def api_validate_cron():
@@ -253,13 +591,39 @@ def api_get_settings():
     settings['cloudflare_worker_domain'] = get_cloudflare_worker_domain()
     settings['cloudflare_email_domains'] = ', '.join(get_cloudflare_email_domains())
     settings['cloudflare_admin_password'] = get_cloudflare_admin_password()
+    settings.pop('cloudflare_ai_username_api_key', None)
+    cloudflare_ai_api_key = get_setting_decrypted('cloudflare_ai_username_api_key', '')
+    settings['cloudflare_ai_username_enabled'] = get_setting('cloudflare_ai_username_enabled', 'false')
+    settings['cloudflare_ai_username_api_url'] = get_setting('cloudflare_ai_username_api_url', '')
+    settings['cloudflare_ai_username_model'] = get_setting('cloudflare_ai_username_model', '')
+    settings['cloudflare_ai_username_prompt'] = get_setting(
+        'cloudflare_ai_username_prompt',
+        CLOUDFLARE_AI_USERNAME_DEFAULT_PROMPT,
+    )
+    settings['cloudflare_ai_username_api_key_configured'] = bool(cloudflare_ai_api_key)
+    settings['cloudflare_ai_username_api_key_masked'] = '********' if cloudflare_ai_api_key else ''
     settings['app_timezone'] = get_app_timezone()
     settings['show_account_created_at'] = get_setting('show_account_created_at', 'true')
     settings['show_account_sort_order'] = get_setting('show_account_sort_order', 'false')
     settings['show_group_id'] = get_setting('show_group_id', 'true')
+    settings['normal_mail_local_retention_enabled'] = get_setting(
+        'normal_mail_local_retention_enabled',
+        'false',
+    )
+    skin_settings = get_skin_settings_payload()
+    settings['active_skin_id'] = skin_settings['active_skin_id']
+    settings['configured_skin_id'] = skin_settings['configured_skin_id']
+    settings['active_skin'] = skin_settings['active_skin']
+    settings['active_skin_asset_hash'] = skin_settings['asset_hash']
     settings['forward_channels'] = get_forward_channels()
     settings['forward_check_interval_minutes'] = get_setting('forward_check_interval_minutes', '5')
-    settings['forward_account_delay_seconds'] = get_setting('forward_account_delay_seconds', '0')
+    settings['forward_check_interval_seconds'] = str(normalize_forward_check_interval_seconds())
+    forward_execution_mode = normalize_forward_execution_mode()
+    settings['forward_execution_mode'] = forward_execution_mode
+    settings['forward_parallel_workers'] = str(normalize_forward_parallel_workers())
+    settings['forward_account_delay_seconds'] = (
+        '0' if forward_execution_mode == 'parallel' else get_setting('forward_account_delay_seconds', '0')
+    )
     settings['forward_email_window_minutes'] = get_setting('forward_email_window_minutes', '0')
     settings['forward_include_junkemail'] = get_setting('forward_include_junkemail', 'false')
     settings['email_forward_recipient'] = get_setting('email_forward_recipient', '')
@@ -476,6 +840,28 @@ def api_update_settings():
         else:
             errors.append('组ID展示必须是 true 或 false')
 
+    if 'normal_mail_local_retention_enabled' in data:
+        retention_enabled = str(data['normal_mail_local_retention_enabled']).strip().lower()
+        if retention_enabled in ('true', 'false'):
+            normalized_retention_enabled = normalize_bool_setting_value(retention_enabled)
+            if set_setting(
+                'normal_mail_local_retention_enabled',
+                normalized_retention_enabled,
+            ):
+                set_normal_mail_local_retention_enabled_cache(normalized_retention_enabled)
+                updated.append('普通邮箱本地保留开关')
+            else:
+                errors.append('更新普通邮箱本地保留开关失败')
+        else:
+            errors.append('普通邮箱本地保留开关必须是 true 或 false')
+
+    if 'active_skin_id' in data:
+        success, error, _skin = set_active_skin(data.get('active_skin_id'))
+        if success:
+            updated.append('当前皮肤')
+        else:
+            errors.append(error or '保存当前皮肤失败')
+
     # 更新对外 API Key
     if 'external_api_key' in data:
         new_ext_key = data['external_api_key'].strip()
@@ -524,6 +910,48 @@ def api_update_settings():
         else:
             errors.append('更新 Cloudflare 管理密码失败')
 
+    if 'cloudflare_ai_username_enabled' in data:
+        enabled = normalize_bool_setting_value(data['cloudflare_ai_username_enabled'])
+        if set_setting('cloudflare_ai_username_enabled', enabled):
+            updated.append('Cloudflare AI 用户名开关')
+        else:
+            errors.append('保存 Cloudflare AI 用户名开关失败')
+
+    if 'cloudflare_ai_username_api_url' in data:
+        if set_setting('cloudflare_ai_username_api_url', str(data['cloudflare_ai_username_api_url']).strip()):
+            updated.append('Cloudflare AI API 地址')
+        else:
+            errors.append('保存 Cloudflare AI API 地址失败')
+
+    if 'cloudflare_ai_username_model' in data:
+        if set_setting('cloudflare_ai_username_model', str(data['cloudflare_ai_username_model']).strip()):
+            updated.append('Cloudflare AI 模型')
+        else:
+            errors.append('保存 Cloudflare AI 模型失败')
+
+    if 'cloudflare_ai_username_prompt' in data:
+        prompt = str(data['cloudflare_ai_username_prompt'] or '').strip() or CLOUDFLARE_AI_USERNAME_DEFAULT_PROMPT
+        if set_setting('cloudflare_ai_username_prompt', prompt):
+            updated.append('Cloudflare AI 提示词')
+        else:
+            errors.append('保存 Cloudflare AI 提示词失败')
+
+    if data.get('cloudflare_ai_username_clear_api_key'):
+        if set_setting_encrypted('cloudflare_ai_username_api_key', ''):
+            updated.append('Cloudflare AI API Key（已清空）')
+        else:
+            errors.append('清空 Cloudflare AI API Key 失败')
+    elif 'cloudflare_ai_username_api_key' in data:
+        ai_api_key = str(data['cloudflare_ai_username_api_key'] or '').strip()
+        if ai_api_key:
+            if set_setting_encrypted('cloudflare_ai_username_api_key', ai_api_key):
+                updated.append('Cloudflare AI API Key')
+            else:
+                errors.append('保存 Cloudflare AI API Key 失败')
+
+    forward_execution_mode_for_delay = normalize_forward_execution_mode()
+    forward_account_delay_updated = False
+
     if 'forward_check_interval_minutes' in data:
         try:
             minutes = int(data['forward_check_interval_minutes'])
@@ -531,22 +959,70 @@ def api_update_settings():
                 errors.append('转发检查间隔必须在 1-60 分钟之间')
             elif set_setting('forward_check_interval_minutes', str(minutes)):
                 updated.append('转发检查间隔')
+                if 'forward_check_interval_seconds' not in data:
+                    if not set_setting('forward_check_interval_seconds', str(minutes * 60)):
+                        errors.append('保存转发秒级轮询间隔失败')
             else:
                 errors.append('保存转发检查间隔失败')
         except ValueError:
             errors.append('转发检查间隔必须是数字')
 
+    if 'forward_check_interval_seconds' in data:
+        try:
+            seconds = parse_forward_check_interval_seconds_input(data['forward_check_interval_seconds'])
+            if set_setting('forward_check_interval_seconds', str(seconds)):
+                updated.append('转发秒级轮询间隔')
+            else:
+                errors.append('保存转发秒级轮询间隔失败')
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if 'forward_execution_mode' in data:
+        try:
+            execution_mode = parse_forward_execution_mode_input(data['forward_execution_mode'])
+            if set_setting('forward_execution_mode', execution_mode):
+                updated.append('转发执行模式')
+                forward_execution_mode_for_delay = execution_mode
+            else:
+                errors.append('保存转发执行模式失败')
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if 'forward_parallel_workers' in data:
+        try:
+            workers = parse_forward_parallel_workers_input(data['forward_parallel_workers'])
+            if set_setting('forward_parallel_workers', str(workers)):
+                updated.append('转发并行 worker 数')
+            else:
+                errors.append('保存转发并行 worker 数失败')
+        except ValueError as exc:
+            errors.append(str(exc))
+
     if 'forward_account_delay_seconds' in data:
         try:
-            seconds = int(data['forward_account_delay_seconds'])
+            seconds = (
+                0 if forward_execution_mode_for_delay == 'parallel'
+                else int(data['forward_account_delay_seconds'])
+            )
             if seconds < 0 or seconds > 60:
                 errors.append('账号间拉取间隔必须在 0-60 秒之间')
             elif set_setting('forward_account_delay_seconds', str(seconds)):
                 updated.append('账号间拉取间隔')
+                forward_account_delay_updated = True
             else:
                 errors.append('保存账号间拉取间隔失败')
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append('账号间拉取间隔必须是数字')
+
+    if (
+        'forward_execution_mode' in data
+        and forward_execution_mode_for_delay == 'parallel'
+        and not forward_account_delay_updated
+    ):
+        if set_setting('forward_account_delay_seconds', '0'):
+            updated.append('账号间拉取间隔')
+        else:
+            errors.append('保存账号间拉取间隔失败')
 
     if 'forward_email_window_minutes' in data:
         try:
@@ -710,6 +1186,97 @@ def api_update_settings():
         return jsonify({'success': False, 'error': '没有需要更新的设置'})
 
 
+# ==================== 皮肤管理 API ====================
+
+@app.route('/api/skins', methods=['GET'])
+@login_required
+def api_list_skins():
+    return jsonify({
+        'success': True,
+        **get_skin_settings_payload(),
+    })
+
+
+@app.route('/api/skins/<skin_id>/activate', methods=['POST'])
+@login_required
+def api_activate_skin(skin_id):
+    success, error, skin = set_active_skin(skin_id)
+    if not success:
+        return jsonify({'success': False, 'error': error or '启用皮肤失败'})
+    return jsonify({
+        'success': True,
+        'message': '皮肤已启用',
+        'active_skin': skin,
+        'asset_hash': get_active_skin_asset_hash(),
+    })
+
+
+@app.route('/api/skins/upload', methods=['POST'])
+@login_required
+def api_upload_skin():
+    uploaded_file = request.files.get('skin') or request.files.get('file')
+    try:
+        skin = install_uploaded_skin_file(uploaded_file)
+    except SkinValidationError as exc:
+        return jsonify({'success': False, 'error': str(exc)})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'安装上传皮肤失败: {sanitize_error_details(str(exc))}'})
+
+    return jsonify({
+        'success': True,
+        'message': '皮肤已安装',
+        'skin': skin,
+    })
+
+
+@app.route('/api/skins/git/install', methods=['POST'])
+@login_required
+def api_install_git_skin():
+    data = request.get_json(silent=True) or {}
+    try:
+        skin = install_git_skin_package(data.get('git_url'), data.get('git_ref', ''))
+    except SkinValidationError as exc:
+        return jsonify({'success': False, 'error': str(exc)})
+    except subprocess.TimeoutExpired:
+        return jsonify({'success': False, 'error': '拉取 Git 皮肤超时'})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'安装 Git 皮肤失败: {sanitize_error_details(str(exc))}'})
+
+    return jsonify({
+        'success': True,
+        'message': 'Git 皮肤已安装',
+        'skin': skin,
+    })
+
+
+@app.route('/api/skins/<skin_id>/git/update', methods=['POST'])
+@login_required
+def api_update_git_skin(skin_id):
+    try:
+        skin = update_git_skin_package(skin_id)
+    except SkinValidationError as exc:
+        return jsonify({'success': False, 'error': str(exc)})
+    except subprocess.TimeoutExpired:
+        return jsonify({'success': False, 'error': '更新 Git 皮肤超时'})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'更新 Git 皮肤失败: {sanitize_error_details(str(exc))}'})
+
+    return jsonify({
+        'success': True,
+        'message': 'Git 皮肤已更新',
+        'skin': skin,
+    })
+
+
+@app.route('/api/skins/<skin_id>', methods=['DELETE'])
+@login_required
+def api_delete_skin(skin_id):
+    success, error = delete_custom_skin(skin_id)
+    if not success:
+        return jsonify({'success': False, 'error': error or '删除皮肤失败'})
+    return jsonify({'success': True, 'message': '皮肤已删除'})
+
+
 # ==================== 对外 API ====================
 
 @app.route('/api/external/emails', methods=['GET'])
@@ -719,11 +1286,8 @@ def api_external_get_emails():
     """对外 API：通过 API Key 获取邮件列表"""
     email_addr = get_query_arg_preserve_plus('email', '').strip()
     folder = request.args.get('folder', 'inbox').strip().lower()
-    try:
-        skip = get_int_query_arg('skip', 0, minimum=0)
-        top = get_int_query_arg('top', 20, minimum=1, maximum=50)
-    except ValueError as exc:
-        return jsonify({'success': False, 'error': str(exc)}), 400
+    skip = parse_non_negative_int(request.args.get('skip', 0), 0)
+    top = parse_non_negative_int(request.args.get('top', 20), 20, 50)
 
     if not email_addr:
         return jsonify({'success': False, 'error': '缺少 email 参数'}), 400
@@ -733,15 +1297,11 @@ def api_external_get_emails():
     if folder not in valid_folders:
         return jsonify({'success': False, 'error': f'folder 参数无效，支持: {", ".join(valid_folders)}'}), 400
 
-    # 限制分页大小
-    if top > 50:
-        top = 50
-
     account = resolve_account_for_email_api(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '邮箱账号不存在'}), 404
 
-    # 获取分组代理设置
+    # 获取代理设置：账号级配置优先，未配置时继承分组代理
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
 
@@ -771,7 +1331,7 @@ def api_external_get_emails():
         graph_error = graph_result.get('error')
         all_errors['graph'] = graph_error
         if isinstance(graph_error, dict) and graph_error.get('type') in ('ProxyError', 'ConnectionError'):
-            return jsonify({'success': False, 'error': '代理连接失败', 'details': all_errors})
+            return jsonify({'success': False, 'error': '账号代理或分组代理连接失败', 'details': all_errors})
 
     # 2. 尝试新版 IMAP
     imap_new_result = get_emails_imap_with_server(
@@ -804,3 +1364,87 @@ def api_external_get_emails():
         all_errors['imap_old'] = imap_old_result.get('error')
 
     return jsonify({'success': False, 'error': '无法获取邮件，所有方式均失败', 'details': all_errors})
+
+
+@app.route('/api/external/outlook/upload', methods=['POST'])
+@csrf_exempt
+@api_key_required
+def api_external_upload_outlook():
+    """对外 API：上传 Outlook 邮箱账号密码到上传表（默认未授权）。
+
+    支持单条 {email, password, remark?} 或批量 {accounts: [...]}。
+    """
+    data = request.get_json(silent=True) or {}
+
+    raw_accounts = data.get('accounts')
+    if isinstance(raw_accounts, list) and raw_accounts:
+        items = [
+            {
+                'email': item.get('email', ''),
+                'password': item.get('password', ''),
+                'remark': item.get('remark', ''),
+            }
+            for item in raw_accounts
+            if isinstance(item, dict)
+        ]
+    elif data.get('email'):
+        items = [{
+            'email': data.get('email', ''),
+            'password': data.get('password', ''),
+            'remark': data.get('remark', ''),
+        }]
+    else:
+        return jsonify({'success': False, 'error': '请求体需包含 email/password 或非空 accounts 数组'}), 400
+
+    summary = add_upload_accounts_bulk(items)
+    return jsonify({'success': True, **summary})
+
+
+@app.route('/api/outlook-upload-accounts', methods=['GET'])
+@login_required
+def api_list_outlook_upload_accounts():
+    """分页查询外部上传的 Outlook 账号，供前端弹框表格展示。"""
+    page = parse_non_negative_int(request.args.get('page', 1), 1) or 1
+    page_size = parse_non_negative_int(request.args.get('page_size', 20), 20, 200)
+    keyword = str(request.args.get('keyword', '') or '').strip()
+    result = query_upload_accounts_page(page=page, page_size=page_size, keyword=keyword)
+    return jsonify({'success': True, **result})
+
+
+@app.route('/api/outlook-upload-accounts', methods=['POST'])
+@login_required
+def api_add_outlook_upload_account():
+    """添加单个外部上传的 Outlook 账号。"""
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email', '') or '').strip()
+    password = str(data.get('password', '') or '').strip()
+    remark = str(data.get('remark', '') or '').strip()
+
+    if not email:
+        return jsonify({'success': False, 'error': '邮箱不能为空'}), 400
+    if not password:
+        return jsonify({'success': False, 'error': '密码不能为空'}), 400
+
+    result = add_upload_account(email, password, remark)
+    db = get_db()
+    db.commit()
+
+    if result['status'] == 'added':
+        return jsonify({'success': True, 'message': '添加成功', 'account': result})
+    elif result['status'] == 'duplicate':
+        return jsonify({'success': False, 'error': '该邮箱已存在'}), 400
+    else:
+        return jsonify({'success': False, 'error': '邮箱格式无效'}), 400
+
+
+@app.route('/api/outlook-upload-accounts/<int:account_id>', methods=['DELETE'])
+@login_required
+def api_delete_outlook_upload_account(account_id):
+    """删除指定 ID 的外部上传账号。"""
+    success = delete_upload_account(account_id)
+    if success:
+        db = get_db()
+        db.commit()
+        return jsonify({'success': True, 'message': '删除成功'})
+    else:
+        return jsonify({'success': False, 'error': '账号不存在'}), 404

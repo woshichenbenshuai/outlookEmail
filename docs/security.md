@@ -1,22 +1,19 @@
 # 🔐 安全配置
 
-## 1. 修改默认登录账号
+## 1. 修改默认密码
 
 **方式一：通过环境变量**
 
 在 `docker-compose.yml` 中：
 ```yaml
 environment:
-  - LOGIN_USERNAME=admin
   - LOGIN_PASSWORD=your_secure_password_here
-  # 可选：留空时自动生成并持久化到 SECRET_KEY_FILE
-  - SECRET_KEY=
-  - SECRET_KEY_FILE=/app/data/secret_key
+  - SECRET_KEY=your-random-secret-key-here
 ```
 
 **方式二：通过 Web 界面**
 
-登录后点击「⚙️ 设置」按钮，在线修改登录用户名和登录密码。
+登录后点击「⚙️ 设置」按钮，在线修改登录密码。
 
 ## 2. 启用 CSRF 防护（推荐）
 
@@ -49,6 +46,7 @@ pip install flask-wtf>=1.2.0
 - Refresh Token（Fernet 对称加密）
 - 登录密码（bcrypt 哈希）
 - 邮箱密码（Fernet 对称加密）
+- 外部上传暂存表中的邮箱密码（Fernet 对称加密，授权成功后清空暂存密码）
 - 对外 API Key（Fernet 对称加密）
 
 **加密密钥：**
@@ -57,8 +55,9 @@ pip install flask-wtf>=1.2.0
 - 100,000 次迭代，SHA256 算法
 
 **重要提示：**
-- SECRET_KEY 可以不手动设置（系统会自动生成并持久化）
-- 但一旦生成后必须保持不变（自动持久化文件不要删）
+- SECRET_KEY 必须保持不变
+- Windows `exe` 首次启动会自动生成并持久化 SECRET_KEY
+- Docker、Python 直跑和生产环境应显式设置固定 SECRET_KEY
 - 更改 SECRET_KEY 会导致无法解密已存储的数据
 - 如需更改，请先导出账号，更改后重新导入
 
@@ -76,6 +75,16 @@ pip install flask-wtf>=1.2.0
 ```sql
 SELECT * FROM audit_logs WHERE action = 'export' ORDER BY created_at DESC;
 ```
+
+## 5.1 账号密码展示二次验证
+
+账号详情接口默认不返回账号密码和 IMAP 密码明文，只返回是否已保存密码的标记。Web 界面点击「验证显示」时，需要再次输入当前登录密码；验证通过后才会获取并显示账号密码。
+
+**保护机制：**
+- 查看账号密码前需要输入登录密码
+- 未验证时保存账号不会清空已保存密码
+- 成功查看账号密码会记录审计日志
+- 审计日志只记录账号和操作信息，不记录密码内容
 
 ## 6. XSS 防护
 
@@ -100,6 +109,17 @@ DOMPurify.sanitize(content, {
 });
 ```
 
+## 6.1 自定义皮肤安全边界
+
+外观皮肤只加载 CSS，不执行皮肤包里的脚本或安装命令。上传 zip 皮肤包时，服务端会拒绝路径穿越、符号链接、脚本文件、HTML 文件和可执行文件；Git 来源安装也会按同一套皮肤格式校验。
+
+仍需按可信管理员功能处理：
+
+- CSS 可以改变界面视觉、隐藏元素或加载远程资源。
+- Git 来源会让服务器主动访问用户填写的仓库地址。
+- 不建议把上传皮肤或 Git 安装能力开放给普通用户。
+- 多人共用部署建议通过防火墙、反向代理或可信网络限制设置页访问来源。
+
 ## 7. 配置防火墙
 
 ```bash
@@ -122,8 +142,8 @@ location / {
 ## 9. 使用强密码
 
 - 登录密码至少 8 位，包含大小写字母、数字和特殊字符
-- `SECRET_KEY` 建议使用随机长字符串（至少 32 字节）
-- 不手动设置时，系统会在首次启动时自动生成强随机密钥并写入 `SECRET_KEY_FILE`
+- **SECRET_KEY 应使用随机生成的长字符串（至少 32 字节）**
+- 生成方法：`python -c 'import secrets; print(secrets.token_hex(32))'`
 - 定期更换密码
 
 ## 10. 数据备份
@@ -138,7 +158,7 @@ cp data/outlook_accounts.db data/outlook_accounts.db.backup
 
 ## 安全最佳实践
 
-1. **保护 SECRET_KEY 持久化文件**：不要泄露、不要随意删除/替换
+1. **固定 SECRET_KEY**：服务器部署必须显式设置，桌面版需保留自动生成的密钥文件
 2. **启用 HTTPS**：生产环境使用 SSL/TLS 加密
 3. **定期更新**：及时更新到最新版本
 4. **监控日志**：定期查看审计日志和应用日志

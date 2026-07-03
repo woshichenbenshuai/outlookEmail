@@ -39,3 +39,8 @@ Thumbs.db
 安全漏洞.md
 /.codex/
 /.tmp/
+/.qoder/
+openspec
+待办
+/.playwright-cli
+.test_tmp/

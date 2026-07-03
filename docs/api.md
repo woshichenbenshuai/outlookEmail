@@ -9,6 +9,7 @@
 - 接口分为两类：
   - 对外 API：`/api/external/*`，使用 API Key
   - 完整管理 API：其余 `/api/*`，先登录 Web，再带 Session Cookie
+- 浏览器扩展可以使用 `POST /api/extension/login` 通过 Web 登录密码换取一次性跳转地址，再建立正常 Web Session
 - 写操作默认使用 JSON 请求体，`Content-Type: application/json`
 - 大多数接口返回 JSON；少数接口返回文件下载或 SSE 事件流
 
@@ -27,6 +28,8 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/version-status` | Session | JSON | 当前版本与仓库版本状态 |
 | GET | `/api/csrf-token` | Session | JSON | 获取当前登录会话对应的 CSRF Token |
+| POST | `/api/extension/login` | Web 登录密码 | JSON | 浏览器扩展获取一次性登录跳转地址 |
+| GET | `/extension-login/<token>` | 一次性 token | Redirect | 消费扩展登录 token，建立 Web Session 后跳转 |
 
 ### 对外 API
 
@@ -34,6 +37,7 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/external/accounts` | API Key | JSON | 获取普通邮箱账号列表 |
 | GET | `/api/external/emails` | API Key | JSON | 获取指定邮箱邮件列表 |
+| POST | `/api/external/outlook/upload` | API Key | JSON | 上传 Outlook 邮箱账号密码到上传表（默认未授权，支持单条/批量） |
 
 ### 分组、账号、标签、项目
 
@@ -48,12 +52,14 @@
 | POST | `/api/export/verify` | Session + CSRF | JSON | 获取导出二次验证令牌 |
 | GET | `/api/groups/<group_id>/export` | Session | `text/plain` 下载 | 导出单个分组账号 |
 | GET | `/api/accounts/export` | Session | `text/plain` 下载 | 导出全部账号 |
-| POST | `/api/accounts/export-selected` | Session + CSRF | `text/plain` 下载 | 导出选中分组账号 |
+| POST | `/api/accounts/export-selected` | Session + CSRF | `text/plain` 下载 | 导出选中分组或选中账号 |
 | GET | `/api/accounts` | Session | JSON | 获取账号列表 |
 | GET | `/api/accounts/search` | Session | JSON | 搜索账号 |
-| GET | `/api/accounts/<account_id>` | Session | JSON | 获取单个账号 |
+| GET | `/api/accounts/<account_id>` | Session | JSON | 获取单个账号，不返回账号密码和 IMAP 密码明文 |
+| POST | `/api/accounts/<account_id>/secrets` | Session + CSRF | JSON | 二次验证后获取账号密码和 IMAP 密码 |
 | POST | `/api/accounts` | Session + CSRF | JSON | 批量导入账号 |
 | PUT | `/api/accounts/<account_id>` | Session + CSRF | JSON | 更新账号 |
+| POST | `/api/accounts/<account_id>/reauthorize` | Session + CSRF | JSON | 重新授权已有 Outlook 账号并自动刷新验证 |
 | DELETE | `/api/accounts/<account_id>` | Session + CSRF | JSON | 按 ID 删除账号 |
 | DELETE | `/api/accounts/email/<email_addr>` | Session + CSRF | JSON | 按邮箱删除账号 |
 | POST | `/api/accounts/batch-delete` | Session + CSRF | JSON | 批量删除账号 |
@@ -61,6 +67,7 @@
 | PUT | `/api/accounts/<account_id>/aliases` | Session + CSRF | JSON | 整体替换账号别名 |
 | POST | `/api/accounts/batch-update-group` | Session + CSRF | JSON | 批量改分组 |
 | POST | `/api/accounts/batch-update-forwarding` | Session + CSRF | JSON | 批量改转发开关 |
+| POST | `/api/accounts/batch-update-proxy` | Session + CSRF | JSON | 批量改账号级代理 |
 | GET | `/api/tags` | Session | JSON | 获取标签列表 |
 | POST | `/api/tags` | Session + CSRF | JSON | 创建标签 |
 | DELETE | `/api/tags/<tag_id>` | Session + CSRF | JSON | 删除标签 |
@@ -107,13 +114,23 @@
 | GET | `/api/email/<email_addr>/<message_id>` | Session | JSON | 获取邮件详情 |
 | GET | `/api/email/<email_addr>/<message_id>/attachments/<attachment_id>` | Session | 文件流 | 下载附件 |
 | GET | `/api/email/<email_addr>/<message_id>/attachments/download-all` | Session | ZIP 文件流 | 打包下载全部附件 |
+| POST | `/api/emails/retain-bodies` | Session + CSRF | JSON | 为已保留普通邮箱列表行补齐正文缓存 |
+| GET | `/api/settings/normal-mail-retention/status` | Session | JSON | 获取普通邮箱本地保留统计与清理状态 |
+| POST | `/api/settings/normal-mail-retention/clear` | Session + CSRF | JSON | 启动普通邮箱本地保留缓存清理 |
 | GET | `/api/temp-emails` | Session | JSON | 获取临时邮箱列表 |
 | POST | `/api/temp-emails/import` | Session + CSRF | JSON | 批量导入临时邮箱 |
 | POST | `/api/temp-emails/batch-delete` | Session + CSRF | JSON | 批量删除临时邮箱 |
 | POST | `/api/temp-emails/tags` | Session + CSRF | JSON | 批量改临时邮箱标签 |
 | GET | `/api/duckmail/domains` | Session | JSON | 获取 DuckMail 域名 |
-| GET | `/api/cloudflare/domains` | Session | JSON | 获取 Cloudflare 域名 |
+| GET | `/api/cloudflare/channels` | Session | JSON | 获取 Cloudflare 渠道列表 |
+| POST | `/api/cloudflare/channels` | Session + CSRF | JSON | 创建 Cloudflare 渠道 |
+| PUT | `/api/cloudflare/channels/<id>` | Session + CSRF | JSON | 更新 Cloudflare 渠道 |
+| DELETE | `/api/cloudflare/channels/<id>` | Session + CSRF | JSON | 删除未被临时邮箱引用的 Cloudflare 渠道 |
+| GET | `/api/cloudflare/domains` | Session | JSON | 获取指定 Cloudflare 渠道域名 |
 | POST | `/api/temp-emails/generate` | Session + CSRF | JSON | 生成临时邮箱 |
+| POST | `/api/temp-emails/generate-batch` | Session + CSRF | JSON | 批量生成 Cloudflare 临时邮箱 |
+| POST | `/api/cloudflare/ai-usernames/test` | Session + CSRF | JSON | 使用草稿配置测试 AI 用户名生成 |
+| POST | `/api/cloudflare/ai-usernames/generate` | Session + CSRF | JSON | 使用已保存配置生成 Cloudflare 用户名列表 |
 | DELETE | `/api/temp-emails/<email_addr>` | Session + CSRF | JSON | 删除临时邮箱 |
 | GET | `/api/temp-emails/<email_addr>/messages` | Session | JSON | 获取临时邮箱邮件列表 |
 | GET | `/api/temp-emails/<email_addr>/messages/<message_id>` | Session | JSON | 获取临时邮件详情 |
@@ -126,6 +143,12 @@
 | GET | `/api/settings` | Session | JSON | 获取系统设置 |
 | PUT | `/api/settings` | Session + CSRF | JSON | 更新系统设置 |
 | POST | `/api/settings/test-forward-channel` | Session + CSRF | JSON | 直接测试转发渠道 |
+| GET | `/api/skins` | Session | JSON | 获取系统级外观皮肤列表与当前皮肤 |
+| POST | `/api/skins/<skin_id>/activate` | Session + CSRF | JSON | 启用指定皮肤 |
+| POST | `/api/skins/upload` | Session + CSRF | JSON | 上传 zip 皮肤包 |
+| POST | `/api/skins/git/install` | Session + CSRF | JSON | 从 Git 仓库安装皮肤 |
+| POST | `/api/skins/<skin_id>/git/update` | Session + CSRF | JSON | 更新 Git 来源皮肤 |
+| DELETE | `/api/skins/<skin_id>` | Session + CSRF | JSON | 删除未启用的自定义皮肤 |
 
 ## 认证
 
@@ -142,6 +165,35 @@
 
 完整 API 需要先登录 Web 界面并携带 Session Cookie。
 
+### 浏览器扩展密码登录
+
+浏览器扩展不使用对外 API Key。扩展先调用 `POST /api/extension/login`，用 Web 登录密码换取 60 秒有效的一次性 `launch_url`；随后在浏览器标签页打开该 URL，服务端会在自身域名下写入正常 Web Session 并跳转到 Web 控制台。
+
+请求体：
+
+```json
+{
+  "password": "web-login-password",
+  "next": "/#settings"
+}
+```
+
+成功响应：
+
+```json
+{
+  "success": true,
+  "launch_url": "/extension-login/<token>?next=/%23settings",
+  "expires_in": 60
+}
+```
+
+说明：
+
+- `next` 可选，必须是站内路径；非法值会回退到 `/`
+- `launch_url` 只能消费一次，过期或重复打开会跳回登录页
+- 扩展打开控制台后，后续 Web 页面仍按完整管理 API 的 Session + CSRF 规则工作
+
 ### CSRF
 
 所有内部写操作默认都应带 `X-CSRFToken` 请求头，值来自 `GET /api/csrf-token`。
@@ -153,6 +205,30 @@ Content-Type: application/json
 X-CSRFToken: <csrf-token>
 Cookie: session=<session-cookie>
 ```
+
+### 账号密码二次验证
+
+`GET /api/accounts/<account_id>` 只返回 `has_password` 和 `has_imap_password` 标记，不返回账号密码或 IMAP 密码明文。需要展示密码时，调用 `POST /api/accounts/<account_id>/secrets` 并在 JSON 请求体中传入当前 Web 登录密码。`field` 可选值为 `password` 或 `imap_password`，用于只获取当前要展示的密码字段；不传 `field` 时兼容返回两个字段：
+
+```json
+{
+  "password": "web-login-password",
+  "field": "password"
+}
+```
+
+验证成功后返回：
+
+```json
+{
+  "success": true,
+  "secrets": {
+    "password": "account-password"
+  }
+}
+```
+
+更新账号时，如果请求体省略 `password` 或 `imap_password` 字段，后端会保留已有值；只有显式传入该字段时才会更新对应密码。
 
 ### 通用响应约定
 
@@ -277,7 +353,7 @@ AI 客户端应优先判断 `success`，再兼容 `error` 既可能是字符串�
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `group_id` | int | 否 | 仅返回指定分组下的账号 |
+| `group_id` | int | 否 | 仅返回指定分组直属账号；不会递归包含子分组 |
 | `limit` | int | 否 | 单页条数，最大 `10000`；不传时保持兼容，返回全部匹配账号 |
 | `offset` | int | 否 | 分页偏移量，默认 `0` |
 | `sort_by` | string | 否 | 排序字段，支持 `created_at`、`email`、`sort_order` |
@@ -346,10 +422,10 @@ curl -H "X-API-Key: your-api-key" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `email` | string | 是 | 主邮箱或别名邮箱；若包含 `+`，会先按完整地址匹配，未命中时再按本地部分从右到左逐级去掉 `+suffix` 回退匹配，兼容主邮箱和别名邮箱 |
+| `email` | string | 是 | 主邮箱或别名邮箱；若包含 `+`，会先按完整地址匹配，未命中时再按本地部分从右到左逐级去掉 `+suffix` 回退匹配；若域名是 `gmail.com` 或 `googlemail.com`，原后缀候选都未命中后会回退到另一个后缀 |
 | `folder` | string | 否 | `inbox`、`junkemail`、`deleteditems`、`all`。`all` 会同时抓取收件箱和垃圾邮件并按时间倒序合并 |
-| `skip` | int | 否 | 分页偏移，默认 `0`。当 `folder=all` 时，对每个文件夹分别跳过 `skip` 封 |
-| `top` | int | 否 | 返回数量，默认 `1`，最大 `50`。当 `folder=all` 时，表示每个文件夹各取 `top` 封 |
+| `skip` | int | 否 | 分页偏移，默认 `0`；非数字使用默认值，负数按 `0` 处理。当 `folder=all` 时，对每个文件夹分别跳过 `skip` 封 |
+| `top` | int | 否 | 返回数量，默认 `1`，最大 `50`；非数字使用默认值，负数按 `0` 处理。当 `folder=all` 时，表示每个文件夹各取 `top` 封 |
 | `subject_contains` | string | 否 | 仅保留主题中包含该关键字的邮件 |
 | `from_contains` | string | 否 | 仅保留发件人中包含该关键字的邮件 |
 | `keyword` | string | 否 | 在主题、预览、正文中做进一步关键字过滤 |
@@ -377,6 +453,8 @@ curl -H "X-API-Key: your-api-key" \
   "success": true,
   "requested_email": "alias@example.com",
   "resolved_email": "user@outlook.com",
+  "resolved_query_email": "alias@example.com",
+  "fallback_used": false,
   "matched_alias": "alias@example.com",
   "method": "Graph API",
   "has_more": true,
@@ -403,6 +481,7 @@ curl -H "X-API-Key: your-api-key" \
 - `top` 是“每个文件夹各取多少封”
 - 例如 `top=1` 时，最多返回 `收件箱 1 + 垃圾邮件 1 = 2` 封
 - `skip` 也是“每个文件夹各跳过多少封”
+- `top=0` 是合法的安全解析结果，会返回空列表而不是回退到默认数量
 - 结果按标准化后的邮件时间统一倒序排序
 - IMAP 场景会优先使用服务器返回的 `INTERNALDATE`；同时兼容 `Tue, 14 Apr 2026 08:20:50 +0000 (UTC)` 这类时间格式
 - 每条邮件会带上 `folder`
@@ -411,18 +490,93 @@ curl -H "X-API-Key: your-api-key" \
   - `partial: true`
   - `details` 中包含失败文件夹的错误信息
 
+#### Gmail / Googlemail 后缀回退
+
+当查询地址是 `@gmail.com` 或 `@googlemail.com` 时，账号解析会先按原地址和原后缀 plus-address 回退候选查找；都未命中后，再使用另一后缀重试。例如 `user+code@gmail.com` 的候选顺序是：
+
+1. `user+code@gmail.com`
+2. `user@gmail.com`
+3. `user+code@googlemail.com`
+4. `user@googlemail.com`
+
+如果使用回退候选命中，响应会包含 `resolved_query_email`、`fallback_used`、`fallback_email` 等字段。
+
+### POST `/api/external/outlook/upload`
+
+上传 Outlook 邮箱账号和密码，保存到独立的上传暂存表 `outlook_upload_accounts`。入库记录的"是否授权"字段默认值为未授权（`is_authorized = 0`）。支持一次上传单条或批量。
+
+> 说明：该接口仅负责存储，不触发授权流程；上传的密码会加密存储，接口响应不会回显密码。
+
+#### 请求体
+
+单条：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `email` | string | 是 | 邮箱账号，入库前转小写并去除首尾空格；重复将被跳过 |
+| `password` | string | 是 | 邮箱密码 |
+| `remark` | string | 否 | 备注 |
+
+批量（与上面二选一）：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `accounts` | array | 是 | 元素为 `{email, password, remark?}` 的数组；非空时按批量处理 |
+
+#### 请求示例
+
+```bash
+# 单条
+curl -X POST -H "X-API-Key: your-api-key" -H "Content-Type: application/json" \
+  -d '{"email":"user@outlook.com","password":"pwd123","remark":"可选"}' \
+  "http://localhost:5000/api/external/outlook/upload"
+
+# 批量
+curl -X POST -H "X-API-Key: your-api-key" -H "Content-Type: application/json" \
+  -d '{"accounts":[{"email":"a@outlook.com","password":"p1"},{"email":"b@outlook.com","password":"p2"}]}' \
+  "http://localhost:5000/api/external/outlook/upload"
+```
+
+#### 成功响应示例
+
+```json
+{
+  "success": true,
+  "total": 2,
+  "added": 1,
+  "duplicate": 1,
+  "invalid": 0,
+  "results": [
+    { "email": "a@outlook.com", "status": "added", "id": 5 },
+    { "email": "b@outlook.com", "status": "duplicate" }
+  ]
+}
+```
+
+#### 返回说明
+
+- `total` / `added` / `duplicate` / `invalid`：本次处理总数与各状态计数
+- `results[].status` 取值：
+  - `added`：新增成功，附带 `id`
+  - `duplicate`：`email` 已存在，被跳过（不覆盖原记录）
+  - `invalid`：`email` 缺少 `@` 或 `password` 为空，未入库
+- 上传密码加密存储，响应不回显 `password`
+- 入库记录 `is_authorized` 一律为 `0`（未授权）
+- 请求体既无 `email` 也无非空 `accounts` 时返回 HTTP 400
+- 缺少 / 无效 API Key 时由鉴权层返回 HTTP 401 / 403
+
 ## 内部 API
 
 ## 分组管理
 
 | 方法 | 路径 | 参数 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/groups` | 无 | 获取所有分组，返回 `account_count`、`sort_position` |
+| GET | `/api/groups` | 无 | 获取所有分组，返回 `parent_id`、`level`、`account_count`、`descendant_account_count`、`sort_position` |
 | GET | `/api/groups/<group_id>` | 路径参数 `group_id` | 获取单个分组详情 |
-| POST | `/api/groups` | JSON: `name`、`description?`、`color?`、`proxy_url?`、`sort_position?` | 创建分组 |
-| PUT | `/api/groups/<group_id>` | JSON: `name`、`description?`、`color?`、`proxy_url?`、`sort_position?` | 更新分组 |
-| DELETE | `/api/groups/<group_id>` | 路径参数 `group_id` | 删除分组，默认分组不能删除 |
-| PUT | `/api/groups/reorder` | JSON: `group_ids: number[]` | 重新排序普通分组 |
+| POST | `/api/groups` | JSON: `name`、`description?`、`color?`、`proxy_url?`、`sort_position?`、`parent_id?` | 创建分组 |
+| PUT | `/api/groups/<group_id>` | JSON: `name`、`description?`、`color?`、`proxy_url?`、`sort_position?`、`parent_id?` | 更新分组或移动父级 |
+| DELETE | `/api/groups/<group_id>` | 路径参数 `group_id` | 删除分组；含子分组时级联删除子分组并把账号移回默认分组 |
+| PUT | `/api/groups/reorder` | JSON: `group_ids: number[]`、`parent_id?` | 重新排序同一父级下的普通分组 |
 
 创建或更新分组请求示例：
 
@@ -432,20 +586,29 @@ curl -H "X-API-Key: your-api-key" \
   "description": "走香港代理",
   "color": "#1a1a1a",
   "proxy_url": "http://127.0.0.1:7890",
-  "sort_position": 2
+  "sort_position": 2,
+  "parent_id": null
 }
 ```
 
+分组支持最多三级树形层级：
+
+- `parent_id=null` 表示一级分组；指定一级分组为父级会创建二级分组，指定二级分组为父级会创建三级分组。
+- 三级分组下不能再创建子分组；临时邮箱分组不能作为父分组，也不能被移动到其他分组下。
+- `sort_position` 只在同一 `parent_id` 下生效，`PUT /api/groups/reorder` 也只重排同一父级的 `group_ids`。
+- `account_count` 是当前分组直属账号数，`descendant_account_count` 是当前分组及所有后代分组账号数。
+- 删除父分组会删除所有后代分组，并把被删除分组中的普通邮箱账号移动到默认分组。
+
 ## 导出与二次验证
 
-导出接口都会先校验一次登录密码，拿到 `verify_token` 后再发起导出。`verify_token` 当前为一次性令牌，默认 5 分钟内有效。
+导出接口都会先校验一次登录密码，拿到 `verify_token` 后再发起导出。`verify_token` 当前为一次性令牌，默认 5 分钟内有效。按分组导出时会包含该分组及所有子分组账号；同时传入父子分组时，账号只会导出一次。
 
 | 方法 | 路径 | 参数 | 返回 |
 | --- | --- | --- | --- |
 | POST | `/api/export/verify` | JSON: `password` | JSON，返回 `verify_token` |
 | GET | `/api/groups/<group_id>/export` | Query: `verify_token` | `text/plain` 文件下载 |
 | GET | `/api/accounts/export` | Query: `verify_token` | `text/plain` 文件下载 |
-| POST | `/api/accounts/export-selected` | JSON: `group_ids: number[]`、`verify_token` | `text/plain` 文件下载 |
+| POST | `/api/accounts/export-selected` | JSON: `group_ids: number[]` 或 `account_ids: number[]`、`verify_token` | `text/plain` 文件下载 |
 
 二次验证请求示例：
 
@@ -474,7 +637,7 @@ curl -H "X-API-Key: your-api-key" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `group_id` | int | 否 | 仅返回指定分组下的账号 |
+| `group_id` | int | 否 | 返回指定分组及所有子分组下的账号 |
 
 #### 响应重点字段
 
@@ -501,11 +664,12 @@ curl -H "X-API-Key: your-api-key" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `q` | string | 是 | 搜索关键词，支持主邮箱、备注、标签、别名邮箱 |
+| `q` | string | 是 | 搜索关键词，支持主邮箱、备注、标签、别名邮箱；输入多个关键词时可用空格或换行分隔，任一关键词命中即返回，最多 `200` 个关键词 |
 | `limit` | int | 否 | 单页条数，最大 `10000` |
 | `offset` | int | 否 | 分页偏移量，默认 `0` |
 | `sort_by` | string | 否 | 排序字段，支持 `created_at`、`email`、`sort_order` |
 | `sort_order` | string | 否 | 排序方向，`asc` 或 `desc`，默认 `desc` |
+| `group_id` | int | 否 | 仅搜索指定分组及所有子分组下的账号，不传则搜索全部分组 |
 | `tag_ids` | string | 否 | 逗号分隔的标签 ID，仅搜索包含任一标签的账号 |
 | `include_untagged` | bool | 否 | 与 `tag_ids` 配合使用，是否包含未打标签账号 |
 
@@ -524,6 +688,12 @@ curl -H "X-API-Key: your-api-key" \
 | `imap_host` | string | 否 | `provider=custom` 时的 IMAP 服务器 |
 | `imap_port` | int | 否 | `provider=custom` 时的 IMAP 端口 |
 | `forward_enabled` | bool | 否 | 导入后是否默认启用转发 |
+| `remark` | string | 否 | 本次新增账号统一备注，不改变 `account_string` 每行格式 |
+| `status` | string | 否 | 本次新增账号统一状态：`active` 或 `inactive` |
+| `tag_ids` | array | 否 | 本次新增账号统一绑定的标签 ID 列表 |
+| `proxy_url` | string | 否 | 本次新增账号统一使用的账号级主代理；留空继承分组代理 |
+| `fallback_proxy_url_1` | string | 否 | 本次新增账号统一使用的账号级回退代理 1 |
+| `fallback_proxy_url_2` | string | 否 | 本次新增账号统一使用的账号级回退代理 2 |
 
 #### 响应重点字段
 
@@ -532,6 +702,7 @@ curl -H "X-API-Key: your-api-key" \
 | `added_count` | 本次新增账号数量 |
 | `skipped_count` | 因重复等原因跳过的账号数量 |
 | `invalid_count` | 格式无效的输入行数量 |
+| `tagged_count` | 本次成功绑定标签的新增账号数量 |
 
 #### 导入格式
 
@@ -548,13 +719,21 @@ curl -H "X-API-Key: your-api-key" \
   "group_id": 1,
   "account_format": "client_id_refresh_token",
   "provider": "outlook",
-  "forward_enabled": false
+  "forward_enabled": false,
+  "remark": "批次 A",
+  "status": "active",
+  "tag_ids": [1, 2],
+  "proxy_url": "socks5://127.0.0.1:1080",
+  "fallback_proxy_url_1": "direct",
+  "fallback_proxy_url_2": ""
 }
 ```
 
 ### GET `/api/accounts/<account_id>`
 
 获取单个账号详情。
+
+账号详情不会返回 `password` 或 `imap_password` 明文，只返回 `has_password` 和 `has_imap_password` 标记。需要查看已保存的账号密码时，必须调用 `POST /api/accounts/<account_id>/secrets` 并传入当前 Web 登录密码完成二次验证。
 
 #### 响应补充字段
 
@@ -564,10 +743,43 @@ curl -H "X-API-Key: your-api-key" \
   "account": {
     "id": 1,
     "email": "user@outlook.com",
+    "has_password": true,
+    "has_imap_password": false,
+    "client_id": "xxx",
+    "refresh_token": "xxx",
     "aliases": ["alias@example.com", "login@example.com"],
     "alias_count": 2,
     "matched_alias": "",
-    "forward_enabled": true
+    "forward_enabled": true,
+    "proxy_url": "socks5://127.0.0.1:1080",
+    "fallback_proxy_url_1": "direct",
+    "fallback_proxy_url_2": "",
+    "proxy_override_enabled": true
+  }
+}
+```
+
+#### 查看密码
+
+```http
+POST /api/accounts/1/secrets
+Content-Type: application/json
+```
+
+```json
+{
+  "password": "web-login-password",
+  "field": "password"
+}
+```
+
+`field` 可选值为 `password` 或 `imap_password`；不传 `field` 时兼容返回两个密码字段。验证通过后返回：
+
+```json
+{
+  "success": true,
+  "secrets": {
+    "password": "account-password"
   }
 }
 ```
@@ -579,6 +791,7 @@ curl -H "X-API-Key: your-api-key" \
 - 若请求体只有 `status`，则只更新账号状态
 - 支持 Outlook 账号和 IMAP 账号
 - 现在支持直接在更新账号时一起保存别名
+- `proxy_url`、`fallback_proxy_url_1`、`fallback_proxy_url_2` 未传时保留账号现有代理配置；显式传空字符串可清空账号覆盖
 
 #### 请求体常用字段
 
@@ -597,6 +810,9 @@ curl -H "X-API-Key: your-api-key" \
 | `remark` | string | 否 | 备注 |
 | `status` | string | 否 | `active` 等状态值 |
 | `forward_enabled` | bool | 否 | 是否开启转发 |
+| `proxy_url` | string | 否 | 账号级主代理；留空且回退代理也为空时继承分组代理 |
+| `fallback_proxy_url_1` | string | 否 | 账号级回退代理 1，支持 `direct` / `直连` |
+| `fallback_proxy_url_2` | string | 否 | 账号级回退代理 2，支持 `direct` / `直连` |
 | `aliases` | array<string> | 否 | 账号别名列表；若传入则按新列表整体替换 |
 
 #### 请求示例
@@ -610,12 +826,80 @@ curl -H "X-API-Key: your-api-key" \
   "remark": "主账号",
   "status": "active",
   "forward_enabled": true,
+  "proxy_url": "socks5://127.0.0.1:1080",
+  "fallback_proxy_url_1": "direct",
+  "fallback_proxy_url_2": "",
   "aliases": [
     "alias@example.com",
     "login@example.com"
   ]
 }
 ```
+
+### POST `/api/accounts/<account_id>/reauthorize`
+
+为已有 Outlook OAuth 账号重新授权。该接口只支持 Outlook 账号，不支持 IMAP 账号。
+
+请求体：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `redirected_url` | string | 是 | Microsoft 授权完成后浏览器地址栏中的完整回调 URL |
+
+接口会从 `redirected_url` 解析授权码，向 Microsoft 换取新的 Refresh Token，随后只更新目标账号的 `client_id`、加密后的 `refresh_token`、`refresh_token_updated_at` 和刷新状态字段。邮箱、密码、分组、状态、转发、代理、备注、别名、标签等字段不会被该接口修改。
+
+授权信息保存成功后，接口会清理旧的刷新失败错误，并立即触发一次单账号 Token 刷新验证。响应中的 `success` 表示授权信息已保存；`validation.success` 表示自动刷新验证是否通过。
+
+请求示例：
+
+```json
+{
+  "redirected_url": "http://localhost:8080/?code=..."
+}
+```
+
+刷新验证成功响应示例：
+
+```json
+{
+  "success": true,
+  "message": "重新授权成功，Token 刷新验证通过",
+  "authorization_updated": true,
+  "validation": {
+    "success": true,
+    "status": "success",
+    "message": "Token 刷新成功"
+  }
+}
+```
+
+刷新验证失败响应示例：
+
+```json
+{
+  "success": true,
+  "message": "重新授权已保存，但自动刷新验证失败",
+  "authorization_updated": true,
+  "validation": {
+    "success": false,
+    "status": "failed",
+    "error": {
+      "code": "TOKEN_REFRESH_FAILED",
+      "message": "Token 刷新失败",
+      "type": "RefreshTokenError",
+      "status": 400
+    },
+    "error_message": "Graph 刷新失败: ..."
+  }
+}
+```
+
+常见错误：
+
+- `ACCOUNT_NOT_FOUND`: 账号不存在
+- `ACCOUNT_REAUTH_UNSUPPORTED`: IMAP 账号不支持重新授权
+- `OAUTH_EXCHANGE_FAILED`: 回调 URL 无效或 Microsoft 换取 Token 失败
+- `ACCOUNT_REAUTH_SAVE_FAILED`: 新授权信息保存失败
 
 ### POST `/api/accounts/batch-update-group`
 
@@ -657,6 +941,39 @@ curl -H "X-API-Key: your-api-key" \
 | `updated_count` | 实际状态发生变化的账号数量 |
 | `updated_accounts` | 被更新的账号列表 |
 | `unchanged_count` | 原本就处于目标状态的账号数量 |
+| `missing_ids` | 未命中的账号 ID |
+
+### POST `/api/accounts/batch-update-proxy`
+
+批量设置或清空账号级代理。账号级代理三项全空时，该账号会继续继承所属分组代理；任一项非空时，账号级配置优先于分组配置。
+
+#### 请求体
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `account_ids` | array<int> | 是 | 账号 ID 列表 |
+| `proxy_url` | string | 否 | 账号级主代理，支持 `direct` / `直连` |
+| `fallback_proxy_url_1` | string | 否 | 回退代理 1 |
+| `fallback_proxy_url_2` | string | 否 | 回退代理 2 |
+
+#### 请求示例
+
+```json
+{
+  "account_ids": [1, 2, 3],
+  "proxy_url": "socks5://127.0.0.1:1080",
+  "fallback_proxy_url_1": "direct",
+  "fallback_proxy_url_2": ""
+}
+```
+
+#### 响应重点字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `updated_count` | 实际代理配置发生变化的账号数量 |
+| `updated_accounts` | 被更新的账号列表 |
+| `unchanged_count` | 原本就处于目标代理配置的账号数量 |
 | `missing_ids` | 未命中的账号 ID |
 
 ### GET `/api/accounts/<account_id>/aliases`
@@ -826,7 +1143,7 @@ curl -H "X-API-Key: your-api-key" \
 | `project_key` | string | 是 | 项目标识，内部会转成小写并去掉首尾空格 |
 | `name` | string | 否 | 项目名称。首次创建时不传则默认使用 `project_key` |
 | `description` | string | 否 | 项目描述 |
-| `group_ids` | array<int> | 否 | 项目范围分组列表；不传时首次创建默认为全量邮箱范围 |
+| `group_ids` | array<int> | 否 | 项目范围分组列表；会包含每个分组及其所有子分组账号；不传时首次创建默认为全量邮箱范围 |
 | `use_alias_email` | bool | 否 | 是否优先把别名邮箱加入项目；默认 `false` |
 
 #### 请求示例
@@ -906,7 +1223,7 @@ curl -H "X-API-Key: your-api-key" \
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `status` | string | 否 | 按项目状态过滤，如 `toClaim`、`failed`、`done` |
-| `group_id` | int | 否 | 按当前分组或项目来源分组过滤 |
+| `group_id` | int | 否 | 按当前分组或项目来源分组过滤；会包含该分组及所有子分组 |
 | `provider` | string | 否 | 按邮箱 provider 过滤 |
 | `keyword` | string | 否 | 在邮箱地址、备注里做模糊搜索 |
 
@@ -1200,8 +1517,8 @@ curl -H "X-API-Key: your-api-key" \
 
 - `q`
 - `status=all|success|failed|never`
-- `page`
-- `page_size`
+- `page`：最小为 `1`
+- `page_size`：最小为 `1`，最大为 `10000`
 
 ### 转发日志与触发
 
@@ -1234,22 +1551,24 @@ curl -H "X-API-Key: your-api-key" \
 
 ### GET `/api/emails/<email_addr>`
 
-内部邮件列表接口。支持主邮箱或别名邮箱；若邮箱包含 `+`，会先按完整地址匹配，未命中时再按本地部分从右到左逐级去掉 `+suffix` 回退匹配，兼容主邮箱和别名邮箱。
+内部邮件列表接口。支持主邮箱或别名邮箱；若邮箱包含 `+`，会先按完整地址匹配，未命中时再按本地部分从右到左逐级去掉 `+suffix` 回退匹配，兼容主邮箱和别名邮箱。若域名是 `gmail.com` 或 `googlemail.com`，原后缀候选都未命中后会继续回退到另一个后缀。
 
 #### 查询参数
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `folder` | string | 否 | `inbox`、`junkemail`、`deleteditems`、`all` |
-| `skip` | int | 否 | 分页偏移，默认 `0` |
-| `top` | int | 否 | 返回数量，默认 `20` |
+| `skip` | int | 否 | 分页偏移，默认 `0`；非数字使用默认值，负数按 `0` 处理 |
+| `top` | int | 否 | 返回数量，默认 `20`；非数字使用默认值，负数按 `0` 处理。远程读取最大 `50`，本地保留读取不额外截断 |
+| `source` | string | 否 | 传 `local` 时只读取普通邮箱本地保留列表；需要 `normal_mail_local_retention_enabled=true` |
+| `local_only` | bool | 否 | `1` / `true` / `yes` / `on` 等价于 `source=local` |
 | `subject_contains` | string | 否 | 仅保留主题中包含该关键字的邮件，读取时保留 `+` 字符 |
 | `from_contains` | string | 否 | 仅保留发件人中包含该关键字的邮件，读取时保留 `+` 字符 |
 | `keyword` | string | 否 | 在主题、预览、正文中做进一步关键字过滤，读取时保留 `+` 字符 |
 
 当 `folder=all` 时，行为与对外 API 一致：同时抓取 `inbox` 与 `junkemail`，按时间合并排序。
 
-成功响应会额外包含 `requested_email`、`resolved_email`；当请求邮箱命中别名时，还会包含 `matched_alias`。
+成功响应会额外包含 `requested_email`、`resolved_email`；当请求邮箱命中别名时，还会包含 `matched_alias`。如果使用 Gmail/Googlemail 或 plus-address 回退候选命中，还会包含 `resolved_query_email`、`fallback_used`、`fallback_email` 等字段。
 
 #### 列表项字段
 
@@ -1266,6 +1585,7 @@ curl -H "X-API-Key: your-api-key" \
 | `has_attachments` | bool | 是否有附件 |
 | `body_preview` | string | 邮件预览 |
 | `folder` | string | 所属文件夹 |
+| `id_mode` | string | 消息 ID 模式：Graph 为 `graph`，OAuth IMAP 常见为 `uid` 或 `sequence`，用于详情、标记已读和附件下载复用同一种 ID 语义 |
 
 ### GET `/api/email/<email_addr>/<message_id>`
 
@@ -1276,7 +1596,10 @@ curl -H "X-API-Key: your-api-key" \
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `folder` | string | 否 | 当前邮件所在文件夹，默认 `inbox` |
-| `method` | string | 否 | 优先取详情的方式，常见为 `graph` |
+| `method` | string | 否 | 优先取详情的方式，常见为 `graph`；传 `imap` 可走 Outlook OAuth IMAP 回退 |
+| `id_mode` | string | 否 | OAuth IMAP 消息 ID 模式，支持 `uid`、`sequence`；缺省或非法值按 `uid` 处理 |
+| `source` | string | 否 | 传 `local` 时优先返回已缓存的本地保留详情正文 |
+| `prefer_local` | bool | 否 | `1` / `true` / `yes` / `on` 等价于 `source=local` |
 
 #### 返回字段
 
@@ -1292,6 +1615,7 @@ curl -H "X-API-Key: your-api-key" \
 | `date` | string | 收件时间 |
 | `body` | string | 邮件正文 |
 | `body_type` | string | `html` 或 `text` |
+| `has_attachments` | bool | 是否有附件 |
 | `attachments` | array<object> | 附件列表 |
 
 `attachments` 中每个对象包含：
@@ -1315,6 +1639,7 @@ curl -H "X-API-Key: your-api-key" \
 | --- | --- | --- | --- |
 | `folder` | string | 否 | 当前邮件所在文件夹，默认 `inbox` |
 | `method` | string | 否 | Outlook 账号优先使用 `graph`，传 `imap` 时走 IMAP 下载 |
+| `id_mode` | string | 否 | OAuth IMAP 附件下载使用的消息 ID 模式，支持 `uid`、`sequence`；缺省按 `uid` 处理 |
 
 ### GET `/api/email/<email_addr>/<message_id>/attachments/download-all`
 
@@ -1328,6 +1653,7 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | --- | --- | --- | --- |
 | `folder` | string | 否 | 当前邮件所在文件夹，默认 `inbox` |
 | `method` | string | 否 | Outlook 账号优先使用 `graph`，传 `imap` 时走 IMAP 下载 |
+| `id_mode` | string | 否 | OAuth IMAP 附件下载使用的消息 ID 模式，支持 `uid`、`sequence`；缺省按 `uid` 处理 |
 
 ### POST `/api/emails/mark-read`
 
@@ -1395,6 +1721,31 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | `errors` | 失败详情列表 |
 | `error` | 第一条失败信息，兼容旧前端逻辑 |
 
+### POST `/api/emails/retain-bodies`
+
+为已保留的普通邮箱列表行补齐详情正文缓存，供本地优先列表、新邮件提示合并后和后续离线详情回退使用。该接口只在 `normal_mail_local_retention_enabled=true` 时执行；关闭时返回 `local_retention_enabled=false` 并跳过所有项目。
+
+#### 请求字段
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `email` | string | 是 | 普通邮箱账号地址或别名地址 |
+| `folder` | string | 否 | 默认文件夹，默认 `inbox`；单个 `items` 项可覆盖 |
+| `method` | string | 否 | 默认读取方式，默认 `graph`；单个 `items` 项可覆盖 |
+| `items` | array | 否 | 待补齐的列表项。每项可包含 `id` / `message_id`、`folder`、`method`、`id_mode` |
+| `ids` | array | 否 | 兼容旧调用；当未传 `items` 时作为待补齐 ID 列表 |
+
+#### 响应字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `cached_count` | 本次成功补齐正文的数量 |
+| `skipped_count` | 已有缓存、参数不完整或超出服务端上限而跳过的数量 |
+| `failed_count` | 远程详情读取失败的数量 |
+| `limit` | 单次最多补齐的服务端上限 |
+| `results` | 单项补齐结果 |
+| `errors` | 单项失败原因 |
+
 ### POST `/api/emails/delete`
 
 批量删除邮件。
@@ -1420,16 +1771,26 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | 方法 | 路径 | 参数 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/temp-emails` | 无 | 获取所有临时邮箱，列表项包含 `tags` 字段 |
-| POST | `/api/temp-emails/import` | JSON: `account_string`、`provider` | 批量导入临时邮箱 |
+| POST | `/api/temp-emails/import` | JSON: `account_string`、`provider`、`tag_ids?` | 批量导入临时邮箱；Cloudflare 导入成功的邮箱可同步绑定标签 |
 | POST | `/api/temp-emails/batch-delete` | JSON: `temp_email_ids` | 批量删除临时邮箱 |
 | GET | `/api/duckmail/domains` | 无 | 获取 DuckMail 可用域名 |
-| GET | `/api/cloudflare/domains` | 无 | 获取 Cloudflare 可用域名 |
+| GET | `/api/cloudflare/channels` | 无 | 获取 Cloudflare 渠道列表 |
+| POST | `/api/cloudflare/channels` | JSON: 渠道配置 | 创建 Cloudflare 渠道 |
+| PUT | `/api/cloudflare/channels/<id>` | JSON: 渠道配置 | 更新 Cloudflare 渠道 |
+| DELETE | `/api/cloudflare/channels/<id>` | 无 | 删除未被引用的 Cloudflare 渠道 |
+| POST | `/api/cloudflare/channels/<id>/test` | 无 | 测试 Cloudflare 渠道管理员 API 连接 |
+| GET | `/api/cloudflare/domains` | Query: `channel_id` | 获取指定 Cloudflare 渠道可用域名 |
+| GET | `/api/cloudflare/messages` | Query: `channel_id?`、`limit?`、`offset?`、`address?` | 使用指定或默认 Cloudflare 渠道的管理员接口查看该渠道全部邮件，可选按收件地址过滤 |
+| POST | `/api/temp-emails/import-cloudflare-addresses` | JSON: `cloudflare_channel_id`、`tag_ids?`、`page_size?`、`stream?` | 从指定 Cloudflare 渠道自动拉取地址列表导入，通过管理员 API 管理；`stream=true` 时返回 Server-Sent Events 流式进度 |
+| POST | `/api/temp-emails/generate-batch` | JSON: `provider=cloudflare`、`count`、`channel_id?`、`domain?`、`usernames?`、`tag_ids?` | 批量生成 Cloudflare 临时邮箱，通过管理员 API 管理 |
+| POST | `/api/cloudflare/ai-usernames/test` | JSON: AI 草稿配置、`count` | 使用未保存或已保存的配置测试 AI 用户名生成 |
+| POST | `/api/cloudflare/ai-usernames/generate` | JSON: `count` | 使用已保存且启用的 AI 配置生成严格等量用户名 |
 
 `/api/temp-emails/import` 的导入格式：
 
 - `provider=gptmail`: 每行一个邮箱
 - `provider=duckmail`: 每行 `邮箱----密码`
-- `provider=cloudflare`: 每行 `邮箱----JWT`
+- `provider=cloudflare`: 每行一个邮箱地址，使用请求中的 `cloudflare_channel_id` 绑定渠道；所有 Cloudflare 邮箱统一通过渠道管理员 API 管理，不再使用 JWT；兼容旧格式 `邮箱----JWT`，会自动提取邮箱部分
 
 ### POST `/api/temp-emails/generate`
 
@@ -1441,7 +1802,7 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | --- | --- | --- |
 | `gptmail` | `prefix?`、`domain?` | 不传则走默认随机生成 |
 | `duckmail` | `domain`、`username`、`password` | 用户名至少 3 位，密码至少 6 位 |
-| `cloudflare` | `domain?`、`username?` | `username` 可留空随机生成 |
+| `cloudflare` | `channel_id`、`domain?`、`username?` | `channel_id` 指定 Cloudflare 渠道；`username` 可留空随机生成 |
 
 #### 请求示例
 
@@ -1453,6 +1814,87 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
   "password": "secret123"
 }
 ```
+
+### POST `/api/temp-emails/generate-batch`
+
+批量生成 Cloudflare 临时邮箱。当前仅支持 `provider=cloudflare`。
+
+#### 请求体
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `provider` | string | 是 | 固定为 `cloudflare` |
+| `count` | int | 是 | 创建数量，范围 `1-50` |
+| `channel_id` | int/string | 否 | Cloudflare 渠道 ID；不传时使用默认渠道 |
+| `domain` | string | 否 | 指定邮箱域名；不传时使用渠道第一个域名 |
+| `usernames` | array<string> | 否 | 显式用户名列表。空或不传时随机生成；非空时清洗后数量必须等于 `count`，且不能重复 |
+| `tag_ids` | array<int> | 否 | 为成功创建的临时邮箱绑定存在的标签 |
+
+用户名清洗规则：转小写；含 `@` 时取 `@` 前缀；删除所有非 `a-z0-9` 字符；清洗后长度必须至少 3；最多保留 32 个字符。
+
+#### 请求示例
+
+```json
+{
+  "provider": "cloudflare",
+  "channel_id": 1,
+  "domain": "mail.example.com",
+  "count": 3,
+  "usernames": ["alpha", "beta@example.com", "sales.ops"],
+  "tag_ids": [2, 5]
+}
+```
+
+#### 成功或部分成功响应示例
+
+```json
+{
+  "success": true,
+  "emails": [
+    "alpha@mail.example.com",
+    "beta@mail.example.com"
+  ],
+  "created_count": 2,
+  "failed_count": 1,
+  "failures": [
+    {
+      "index": 3,
+      "username": "salesops",
+      "error": "upstream rejected"
+    }
+  ],
+  "tagged_count": 2,
+  "message": "已创建 2 个 Cloudflare 临时邮箱"
+}
+```
+
+如果全部创建失败，`success=false`，并返回第一个失败原因到 `error`。
+
+### POST `/api/cloudflare/ai-usernames/test`
+
+使用草稿配置测试 AI 用户名生成，不创建邮箱、不保存生成结果。可用于设置页保存前测试。
+
+#### 请求体
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `api_url` | string | 是 | OpenAI-compatible API 地址；可传基础 `/v1` 地址，后端会补 `/chat/completions` |
+| `model` | string | 是 | 模型名称 |
+| `api_key` | string | 否 | AI API Key；省略时尝试使用已保存密钥 |
+| `prompt` | string | 否 | 提示词模板，支持 `{count}` 和 `{seed}` |
+| `count` | int | 否 | 期望数量，范围 `1-50`，默认 `5` |
+
+### POST `/api/cloudflare/ai-usernames/generate`
+
+使用已保存且已启用的 Cloudflare AI 用户名配置生成用户名列表。该接口只返回用户名，不创建邮箱、不绑定标签。
+
+#### 请求体
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `count` | int | 是 | 期望数量，范围 `1-50` |
+
+该接口要求 AI 原始返回数量和清洗后的数量都严格等于 `count`。数量不足、过多、重复或清洗后无效都会返回 `success=false`，不会随机补齐或截断。
 
 ### 临时邮箱邮件接口
 
@@ -1467,12 +1909,83 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 
 `GET /messages` 与 `POST /refresh` 都会返回统一结构的 `emails` 列表。`POST /refresh` 还会包含 `new_count`，表示本次新保存的邮件数量。
 
+### Cloudflare 渠道管理
+
+Cloudflare Temp Email 支持多渠道配置。每个渠道包含 `name`、`worker_domain`、`email_domains`、`admin_password`、`enabled`、`is_default`。`email_domains` 可选，留空时渠道仍可保存但不能在生成邮箱时自动选择域名；管理员密码只在保存时提交；列表响应只返回 `admin_password_configured`。
+
+创建渠道：
+
+```http
+POST /api/cloudflare/channels
+```
+
+```json
+{
+  "name": "cfmail-us",
+  "worker_domain": "cfmail-us.example.workers.dev",
+  "email_domains": "mail-us.example.com, alt-us.example.com",
+  "admin_password": "ADMIN_PASSWORD",
+  "enabled": true,
+  "is_default": true
+}
+```
+
+更新已有渠道时 `admin_password` 可留空，表示保留原密码；`email_domains` 也可留空，域名查询接口会返回成功响应和空列表。删除渠道前系统会检查是否仍有 Cloudflare 临时邮箱引用该渠道；被引用的渠道不能删除，可以先停用。
+
+### GET `/api/cloudflare/messages`
+
+查看指定 Cloudflare 渠道 Worker 的全部邮件；未传 `channel_id` 时使用默认 Cloudflare 渠道。该接口需要 Web 登录 session，不使用对外 API Key；它不同于普通邮箱的 `folder=all`，后者只聚合某个普通邮箱账号的收件箱和垃圾邮件。本接口不提供跨 Cloudflare 渠道聚合视图。
+
+#### 查询参数
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `channel_id` | int | 否 | Cloudflare 渠道 ID；不传时使用默认渠道 |
+| `limit` | int | 否 | 返回数量，默认 `50`，最大 `100` |
+| `offset` | int | 否 | 分页偏移，默认 `0` |
+| `address` | string | 否 | 收件地址过滤；不传时查看该渠道 Worker 全部邮件 |
+
+当 `address` 是 `@gmail.com` 或 `@googlemail.com`，且第一次地址过滤查询成功但返回 0 封邮件时，会在同一渠道内自动用另一个后缀重试。响应中的 `channel_id`、`channel_name`、`requested_email`、`queried_email`、`fallback_used` 会说明实际查询范围和地址。
+
+#### 成功响应示例
+
+```json
+{
+  "success": true,
+  "method": "Cloudflare Admin",
+  "channel_id": 1,
+  "channel_name": "cfmail-us",
+  "requested_email": "user@gmail.com",
+  "queried_email": "user@googlemail.com",
+  "fallback_used": true,
+  "limit": 50,
+  "offset": 0,
+  "count": 1,
+  "total_count": 1,
+  "has_more": false,
+  "emails": [
+    {
+      "id": "cf-admin-123",
+      "from": "sender@example.com",
+      "to": "user@googlemail.com",
+      "subject": "Verification code",
+      "body_preview": "Your code is 123456",
+      "date": 1770000000,
+      "timestamp": 1770000000,
+      "body_type": "text",
+      "folder": "cloudflare"
+    }
+  ]
+}
+```
+
 ## OAuth 辅助接口
 
 | 方法 | 路径 | 参数 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/oauth/auth-url` | 无 | 生成 Microsoft OAuth 授权链接 |
 | POST | `/api/oauth/exchange-token` | JSON: `redirected_url` | 从回调 URL 中解析 `code` 并换取 Refresh Token |
+| POST | `/api/accounts/<account_id>/reauthorize` | JSON: `redirected_url` | 为已有 Outlook 账号重新授权并自动刷新验证 |
 
 换取 Token 请求示例：
 
@@ -1481,6 +1994,8 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
   "redirected_url": "http://localhost:8080/?code=..."
 }
 ```
+
+注意：Microsoft 授权码通常只能使用一次。为已有账号重新授权时，应直接调用 `/api/accounts/<account_id>/reauthorize`，不要先调用 `/api/oauth/exchange-token` 预览后再重复提交同一个回调 URL。
 
 ## 设置接口
 
@@ -1511,14 +2026,28 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | `external_api_key` | 当前对外 API Key |
 | `duckmail_base_url` | DuckMail API 地址 |
 | `duckmail_api_key` | DuckMail API Key |
-| `cloudflare_worker_domain` | Cloudflare Worker 域名 |
-| `cloudflare_email_domains` | Cloudflare 邮箱域名列表，逗号分隔字符串 |
-| `cloudflare_admin_password` | Cloudflare 管理密码 |
+| `cloudflare_worker_domain` | 旧单渠道 Cloudflare Worker 域名，主要用于升级迁移 |
+| `cloudflare_email_domains` | 旧单渠道 Cloudflare 邮箱域名列表，主要用于升级迁移 |
+| `cloudflare_admin_password` | 旧单渠道 Cloudflare 管理密码，主要用于升级迁移 |
+| `cloudflare_ai_username_enabled` | 是否启用 Cloudflare AI 用户名生成 |
+| `cloudflare_ai_username_api_url` | Cloudflare AI 用户名生成 API 地址 |
+| `cloudflare_ai_username_model` | Cloudflare AI 用户名生成模型 |
+| `cloudflare_ai_username_prompt` | Cloudflare AI 用户名生成提示词模板 |
+| `cloudflare_ai_username_api_key_configured` | 是否已保存 Cloudflare AI API Key |
+| `cloudflare_ai_username_api_key_masked` | Cloudflare AI API Key 掩码，不返回明文 |
 | `app_timezone` | 当前系统时区，IANA 时区名，例如 `Asia/Shanghai` |
 | `show_account_created_at` | 是否在邮箱列表展示创建时间 |
 | `show_account_sort_order` | 是否在邮箱列表展示自定义排序值 |
+| `active_skin_id` | 当前实际生效皮肤 ID；配置不可用时会返回 `classic` |
+| `configured_skin_id` | 当前保存的皮肤 ID；可能因为皮肤不可用而与 `active_skin_id` 不同 |
+| `active_skin` | 当前实际生效皮肤对象 |
+| `active_skin_asset_hash` | 当前皮肤 CSS 资源版本，用于刷新 `/assets/active-skin.css` |
 | `forward_channels` | 当前启用的转发渠道 |
-| `forward_check_interval_minutes` | 转发检查间隔 |
+| `forward_check_interval_seconds` | 转发轮询间隔秒数 |
+| `forward_check_interval_minutes` | 兼容旧客户端的转发检查间隔分钟数 |
+| `forward_execution_mode` | 转发执行模式，`serial` 或 `parallel` |
+| `forward_parallel_workers` | 并行模式 worker 数 |
+| `forward_account_delay_seconds` | 串行模式下账号间隔秒数；并行模式返回 `0` |
 | `forward_email_window_minutes` | 转发时间窗口 |
 | `forward_include_junkemail` | 是否转发垃圾箱 |
 | `email_forward_recipient` | SMTP 转发收件人 |
@@ -1532,6 +2061,7 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | `smtp_use_ssl` | 是否启用 SSL |
 | `telegram_bot_token` | Telegram Bot Token |
 | `telegram_chat_id` | Telegram Chat ID |
+| `normal_mail_local_retention_enabled` | 是否启用普通邮箱本地保留 |
 
 ### PUT `/api/settings`
 
@@ -1551,7 +2081,9 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | `app_timezone` | string | 系统时区，使用 IANA 时区名，例如 `Asia/Shanghai` |
 | `show_account_created_at` | bool | 是否在邮箱列表展示创建时间 |
 | `show_account_sort_order` | bool | 是否在邮箱列表展示自定义排序值 |
+| `active_skin_id` | string | 当前系统级外观皮肤 ID；所有登录设备共用同一设置 |
 | `external_api_key` | string | 对外 API Key，可传空字符串清空 |
+| `normal_mail_local_retention_enabled` | bool/string | 是否启用普通邮箱本地保留；通过 `/api/settings` 更新会同步刷新后端进程内读取缓存 |
 
 #### 临时邮箱服务相关字段
 
@@ -1559,18 +2091,28 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 | --- | --- | --- |
 | `duckmail_base_url` | string | DuckMail API 地址 |
 | `duckmail_api_key` | string | DuckMail API Key |
-| `cloudflare_worker_domain` | string | Cloudflare Worker 域名 |
-| `cloudflare_email_domains` | string | Cloudflare 邮箱域名，逗号分隔 |
-| `cloudflare_admin_password` | string | Cloudflare 管理密码 |
+| `cloudflare_worker_domain` | string | 旧单渠道 Cloudflare Worker 域名；新配置请使用 `/api/cloudflare/channels` |
+| `cloudflare_email_domains` | string | 旧单渠道 Cloudflare 邮箱域名；新配置请使用 `/api/cloudflare/channels` |
+| `cloudflare_admin_password` | string | 旧单渠道 Cloudflare 管理密码；新配置请使用 `/api/cloudflare/channels` |
+| `cloudflare_ai_username_enabled` | bool/string | 是否启用 Cloudflare AI 用户名生成 |
+| `cloudflare_ai_username_api_url` | string | OpenAI-compatible API 地址 |
+| `cloudflare_ai_username_model` | string | 模型名称 |
+| `cloudflare_ai_username_prompt` | string | 提示词模板，支持 `{count}` 和 `{seed}` |
+| `cloudflare_ai_username_api_key` | string | AI API Key；非空时加密保存，空字符串会保留已有值 |
+| `cloudflare_ai_username_clear_api_key` | bool | 传 `true` 时清空已保存的 AI API Key |
 
 #### 转发与 SMTP / Telegram 相关字段
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `forward_check_interval_minutes` | int | 轮询间隔，范围 `1-60` |
+| `forward_check_interval_seconds` | int | 轮询间隔秒数，范围 `20-3600` |
+| `forward_check_interval_minutes` | int | 兼容旧客户端的轮询间隔分钟数，范围 `1-60`；未同时传 seconds 时会同步写入秒级配置 |
+| `forward_execution_mode` | string | `serial` 或 `parallel`；保存为 `parallel` 时账号间隔会归零 |
+| `forward_parallel_workers` | int | 并行模式 worker 数，范围 `1-10` |
+| `forward_account_delay_seconds` | int | 串行模式下账号间隔，范围 `0-60`；并行模式会保存为 `0` |
 | `forward_email_window_minutes` | int | 转发邮件时间范围，范围 `0-10080`，`0` 表示不限制 |
 | `forward_include_junkemail` | bool | 是否把垃圾箱邮件也纳入转发轮询 |
-| `forward_channels` | array<string> | `smtp` / `telegram` |
+| `forward_channels` | array<string> | `smtp` / `telegram` / `wecom` |
 | `email_forward_recipient` | string | SMTP 转发收件人 |
 | `smtp_host` | string | SMTP 主机 |
 | `smtp_port` | int | SMTP 端口 |
@@ -1587,11 +2129,235 @@ ZIP 内文件名使用附件原始文件名；如果多个附件同名，会自�
 
 ```json
 {
-  "forward_check_interval_minutes": 5,
+  "forward_check_interval_seconds": 20,
+  "forward_execution_mode": "parallel",
+  "forward_parallel_workers": 4,
+  "forward_account_delay_seconds": 0,
   "forward_email_window_minutes": 30,
   "forward_include_junkemail": true,
   "smtp_provider": "outlook",
   "forward_channels": ["smtp", "telegram"]
+}
+```
+
+### GET `/api/skins`
+
+获取系统级外观皮肤列表、当前配置值和当前实际生效皮肤。该接口要求已登录。
+
+成功响应示例：
+
+```json
+{
+  "success": true,
+  "configured_skin_id": "midnight-sample",
+  "active_skin_id": "midnight-sample",
+  "asset_hash": "a1b2c3d4e5f6a7b8",
+  "active_skin": {
+    "id": "midnight-sample",
+    "name": "Midnight Sample",
+    "version": "1.0.0",
+    "source_type": "upload",
+    "builtin": false,
+    "active": true,
+    "status": "ok",
+    "asset_hash": "a1b2c3d4e5f6a7b8",
+    "last_error": ""
+  },
+  "skins": []
+}
+```
+
+字段说明：
+
+| 字段 | 说明 |
+| --- | --- |
+| `configured_skin_id` | `settings` 表中保存的皮肤 ID |
+| `active_skin_id` | 当前实际生效的皮肤 ID；配置不可用时会回退为 `classic` |
+| `asset_hash` | 当前皮肤 CSS 版本，可作为 `/assets/active-skin.css?v=...` 参数 |
+| `skins` | 已安装皮肤列表，始终包含内置 `classic` |
+
+皮肤对象常见字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 皮肤 ID |
+| `name` | 显示名称 |
+| `version` | 版本 |
+| `description` | 描述 |
+| `source_type` | `builtin`、`upload` 或 `git` |
+| `builtin` | 是否内置皮肤 |
+| `active` | 是否当前实际生效 |
+| `status` | `ok` 或 `invalid` |
+| `last_error` | 最近一次校验或读取错误 |
+| `git_url` | Git 来源地址，仅 Git 来源皮肤返回 |
+| `git_ref` | Git ref，仅 Git 来源皮肤返回 |
+
+### POST `/api/skins/<skin_id>/activate`
+
+启用指定皮肤。该设置是系统级设置，保存后所有登录设备都会使用同一当前皮肤。
+
+成功响应示例：
+
+```json
+{
+  "success": true,
+  "message": "皮肤已启用",
+  "active_skin": {
+    "id": "classic",
+    "source_type": "builtin",
+    "active": false,
+    "status": "ok"
+  },
+  "asset_hash": "classic"
+}
+```
+
+失败时常见错误：
+
+- `皮肤 ID 无效`
+- `皮肤不存在`
+- `皮肤不可用`
+
+也可以通过 `PUT /api/settings` 提交 `active_skin_id` 达到同样效果。
+
+### POST `/api/skins/upload`
+
+上传 zip 皮肤包。表单字段名支持 `skin` 或 `file`。
+
+请求示例：
+
+```bash
+curl -X POST \
+  -H "X-CSRFToken: <csrf-token>" \
+  -b "session=<session-cookie>" \
+  -F "skin=@skin.zip" \
+  "http://localhost:5000/api/skins/upload"
+```
+
+成功响应示例：
+
+```json
+{
+  "success": true,
+  "message": "皮肤已安装",
+  "skin": {
+    "id": "midnight-sample",
+    "name": "Midnight Sample",
+    "version": "1.0.0",
+    "source_type": "upload",
+    "status": "ok"
+  }
+}
+```
+
+格式要求见 [`docs/skins.md`](skins.md)。上传失败不会改变当前启用皮肤。
+
+### POST `/api/skins/git/install`
+
+从 Git 仓库安装皮肤。仓库根目录必须包含 `skin.json` 和 CSS 入口文件。
+
+请求示例：
+
+```json
+{
+  "git_url": "https://github.com/user/outlook-skin.git",
+  "git_ref": "main"
+}
+```
+
+说明：
+
+- `git_url` 必填。
+- `git_ref` 可选，可以是分支、tag 或其他 `git clone --branch` 可解析的 ref。
+- 运行环境必须安装 `git`。
+- 私有仓库凭据没有专门管理入口，不建议把凭据直接写进多人可见的 URL。
+
+成功响应与上传接口一致。安装失败不会改变当前启用皮肤。
+
+### POST `/api/skins/<skin_id>/git/update`
+
+更新已安装的 Git 来源皮肤。服务端会使用该皮肤保存的 `git_url` 和 `git_ref` 重新拉取，并要求更新后的 `skin.json.id` 与原皮肤 ID 一致。
+
+成功响应示例：
+
+```json
+{
+  "success": true,
+  "message": "Git 皮肤已更新",
+  "skin": {
+    "id": "midnight-sample",
+    "source_type": "git",
+    "status": "ok"
+  }
+}
+```
+
+更新失败时不会覆盖现有皮肤文件。
+
+### DELETE `/api/skins/<skin_id>`
+
+删除未启用的自定义皮肤。不能删除内置 `classic`，也不能直接删除当前启用的皮肤；需要先切换到其他皮肤或 `classic`。
+
+成功响应示例：
+
+```json
+{
+  "success": true,
+  "message": "皮肤已删除"
+}
+```
+
+### GET `/assets/active-skin.css`
+
+返回当前实际生效皮肤的 CSS。该资源用于页面加载，不要求 Session；配置不可用或 CSS 读取失败时返回空的 classic fallback CSS。
+
+客户端可使用 `GET /api/skins` 或 `GET /api/settings` 返回的 `asset_hash` / `active_skin_asset_hash` 作为查询参数刷新缓存：
+
+```txt
+/assets/active-skin.css?v=<asset_hash>
+```
+
+### GET `/api/settings/normal-mail-retention/status`
+
+获取普通邮箱本地保留统计和清理任务状态。
+
+#### 成功响应示例
+
+```json
+{
+  "success": true,
+  "status": {
+    "enabled": true,
+    "saved_message_count": 128,
+    "cached_body_count": 42,
+    "estimated_retained_bytes": 1048576,
+    "db_file_bytes": 5242880,
+    "clear_status": {
+      "state": "idle",
+      "message": ""
+    }
+  }
+}
+```
+
+`clear_status.state` 可能为 `idle`、`running`、`succeeded` 或 `failed`。统计值用于界面展示和清理决策，不是精确配额。
+
+### POST `/api/settings/normal-mail-retention/clear`
+
+启动后台清理任务，删除 `retained_normal_mail_messages` 中的普通邮箱本地保留数据。该接口不会自动关闭 `normal_mail_local_retention_enabled`；关闭开关由 `PUT /api/settings` 独立完成。
+
+清理任务是进程内状态：重复请求不会启动第二个删除线程，而是返回当前 `running` 状态并带 `already_running=true`。后台删除遇到短暂 SQLite `database is locked` 会有限重试；最终结果通过 status 接口轮询。
+
+#### 成功响应示例
+
+```json
+{
+  "success": true,
+  "already_running": false,
+  "status": {
+    "state": "running",
+    "message": "正在清理普通邮箱本地保留缓存"
+  }
 }
 ```
 
@@ -1640,7 +2406,7 @@ Telegram 测试：
 
 ### 代理使用
 
-账号邮箱相关 API 当前会优先继承账号所属分组的 `proxy_url`：
+账号邮箱相关 API 当前会优先使用账号级代理配置；账号 `proxy_url`、`fallback_proxy_url_1`、`fallback_proxy_url_2` 三项全空时，才继承账号所属分组的代理配置。若当前分组未配置代理，会继续向上查找父级分组代理，直到找到有代理配置的祖先分组或到达一级分组：
 
 - Graph token 获取
 - Graph 邮件列表

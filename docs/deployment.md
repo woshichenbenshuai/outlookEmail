@@ -1,6 +1,20 @@
 # 🚀 部署指南
 
-## 方式一：使用 Docker（推荐）
+## 方式一：使用 Windows `exe`
+
+从 GitHub Releases 下载对应版本的 `OutlookEmail-windows-x64-*.zip`，解压后直接运行 `OutlookEmail.exe`。
+
+**桌面版首次启动会自动：**
+- 创建本地数据目录
+- 初始化数据库
+- 自动生成并持久化 `SECRET_KEY`
+
+**Windows 默认数据目录：**
+- `%APPDATA%\OutlookEmail`
+
+默认访问地址仍为 `http://127.0.0.1:5000`。
+
+## 方式二：使用 Docker（推荐服务器部署）
 
 直接使用 GitHub Actions 自动构建的镜像，无需本地构建：
 
@@ -11,10 +25,10 @@ docker pull ghcr.io/assast/outlookemail:latest
 # 运行容器
 docker run -d \
   --name outlook-mail-reader \
-  -p 17001:5000 \
+  -p 5000:5000 \
   -v $(pwd)/data:/app/data \
-  -e LOGIN_USERNAME=admin \
   -e LOGIN_PASSWORD=admin123 \
+  -e SECRET_KEY=your-secret-key-here \
   ghcr.io/assast/outlookemail:latest
 
 # 查看日志
@@ -31,7 +45,7 @@ docker rm outlook-mail-reader
 - 创建默认分组和临时邮箱分组
 - 设置默认密码（admin123）
 
-## 方式二：使用 Python 直接运行
+## 方式三：使用 Python 直接运行
 
 ```bash
 # 克隆仓库
@@ -41,9 +55,9 @@ cd outlookEmail
 # 安装依赖
 pip install -r requirements.txt
 
-# 设置环境变量（可选）
-export LOGIN_USERNAME=admin
+# 设置环境变量
 export LOGIN_PASSWORD=admin123
+export SECRET_KEY=your-secret-key-here
 export PORT=5000
 
 # 运行应用
@@ -51,6 +65,7 @@ python web_outlook_app.py
 ```
 
 访问 `http://localhost:5000` 即可使用。
+服务器部署建议始终显式设置固定 `SECRET_KEY`。
 
 ## 运行模式说明
 
@@ -66,44 +81,48 @@ gunicorn -k gthread -w 1 --threads ${GUNICORN_THREADS:-4} ...
 
 ## 使用 Docker Compose
 
-仓库已内置 [docker-compose.yml](../docker-compose.yml)，可直接使用。
+```yaml
+version: '3.8'
+
+services:
+  outlook-mail-reader:
+    image: ghcr.io/assast/outlookemail:latest
+    container_name: outlook-mail-reader
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - LOGIN_PASSWORD=admin123
+      - SECRET_KEY=your-secret-key-here
+      - FLASK_ENV=production
+      - GPTMAIL_API_KEY=your-api-key
+    restart: unless-stopped
+```
 
 ```bash
-# 1) 复制环境变量模板
-cp .env.example .env
-
-# 2) 按需修改 .env（例如端口、登录账号）
-# PORT=5000
-# HOST_PORT=17001
-# LOGIN_USERNAME=admin
-# LOGIN_PASSWORD=你的强密码
-# SECRET_KEY 可留空：首次启动会自动生成并写入 data/secret_key
-
 # 启动服务
-docker compose up -d --build
+docker-compose up -d
 
 # 查看定时任务启动日志（应出现“定时任务已启动”）
-docker compose logs -f
+docker-compose logs -f
 
 # 停止服务
-docker compose down
+docker-compose down
 ```
 
 ## 定时刷新说明
 
 - 应用在 `python web_outlook_app.py`、Docker、Docker Compose、Gunicorn 单 worker 模式下都会自动初始化定时任务。
-- 如需确认定时任务是否已启动，可执行 `docker compose logs -f`，日志中应出现“定时任务已启动”。
+- 如需确认定时任务是否已启动，可执行 `docker-compose logs -f`，日志中应出现“定时任务已启动”。
 - 若使用 Cron 模式，请确认已在系统设置中开启 `use_cron_schedule`，并填写正确的 5 段 Cron 表达式。
 
 ## 环境变量配置
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `SECRET_KEY` | Session 密钥（可选） | 留空时自动生成并持久化到 `SECRET_KEY_FILE` |
-| `SECRET_KEY_FILE` | SECRET_KEY 持久化文件路径 | `/app/data/secret_key`（Docker） / `data/secret_key`（本地） |
-| `LOGIN_USERNAME` | 登录用户名 | `admin` |
+| `SECRET_KEY` | Session 密钥（服务器部署强烈建议固定设置） | Windows `exe` 首次启动会自动生成并持久化；Docker / Python / 生产环境请显式设置固定值，不要随意修改，否则会导致已存储敏感数据无法解密 |
 | `LOGIN_PASSWORD` | 登录密码 | `admin123` |
-| `HOST_PORT` | 主机映射端口 | `5000` |
 | `FLASK_ENV` | 运行环境 | `production` |
 | `PORT` | 应用端口 | `5000` |
 | `HOST` | 监听地址 | `0.0.0.0` |
@@ -118,11 +137,16 @@ docker compose down
 | `OAUTH_CLIENT_ID` | OAuth 客户端 ID | `建议使用自己的，如果实在搞不到不填的话会使用默认的` |
 | `OAUTH_REDIRECT_URI` | OAuth 重定向 URI | `建议使用自己的，如果实在搞不到不填的话会使用默认的` |
 
-> 安全建议：若你手动设置 `SECRET_KEY`，请使用至少 32 字符的随机字符串，且不要在后续随意更改。
+**生成 SECRET_KEY：**
+```bash
+python -c 'import secrets; print(secrets.token_hex(32))'
+```
 
 ## 数据持久化
 
 数据库文件存储在 `./data` 目录中，通过 Docker Volume 挂载实现持久化。
+
+自定义外观皮肤文件存储在数据库文件同目录下的 `skins/` 目录。默认数据库路径是 `data/outlook_accounts.db` 时，皮肤目录为 `data/skins/`。Docker 部署应继续挂载整个 `./data:/app/data`，不要只备份单个数据库文件，否则自定义皮肤文件会丢失并回退到内置 `classic` 皮肤。
 
 数据库包含以下表：
 - `settings` - 系统设置（登录密码、API Key 等）
@@ -134,18 +158,11 @@ docker compose down
 
 ## 端口映射
 
-默认映射 `5000 -> 5000`，可通过 `.env` 覆盖主机端口：
-
-```env
-HOST_PORT=17001
-PORT=5000
-```
-
-也可以直接在 `docker-compose.yml` 中修改：
+默认映射 5000 端口，可以在 `docker-compose.yml` 中修改：
 
 ```yaml
 ports:
-  - "17001:5000"  # 将容器 5000 映射到主机 17001
+  - "8080:5000"  # 将容器的 5000 端口映射到主机的 8080 端口
 ```
 
 ## 镜像说明
@@ -169,8 +186,8 @@ ports:
 
 ```bash
 docker pull ghcr.io/assast/outlookemail:latest
-docker compose down
-docker compose up -d
+docker-compose down
+docker-compose up -d
 ```
 
 ### 自己构建镜像（可选）
@@ -179,9 +196,8 @@ docker compose up -d
 docker build -t outlook-mail-reader .
 docker run -d \
   --name outlook-mail-reader \
-  -p 17001:5000 \
+  -p 5000:5000 \
   -v $(pwd)/data:/app/data \
-  -e LOGIN_USERNAME=admin \
   -e LOGIN_PASSWORD=admin123 \
   outlook-mail-reader
 ```
