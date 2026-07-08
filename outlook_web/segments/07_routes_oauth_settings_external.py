@@ -36,8 +36,23 @@ def extract_oauth_authorization_code(redirected_url: str) -> tuple[bool, str, st
     return True, auth_code, ''
 
 
+def validate_oauth_runtime_config() -> str:
+    missing = []
+    if not str(OAUTH_CLIENT_ID or '').strip():
+        missing.append('OAUTH_CLIENT_ID')
+    if not str(OAUTH_REDIRECT_URI or '').strip():
+        missing.append('OAUTH_REDIRECT_URI')
+    if missing:
+        return f"OAuth 配置缺失: {', '.join(missing)}，请在 .env 或环境变量中设置后重启服务"
+    return ''
+
+
 def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
     """使用授权后的回调 URL 换取 Microsoft OAuth token。"""
+    config_error = validate_oauth_runtime_config()
+    if config_error:
+        return {'success': False, 'error': config_error}
+
     success, auth_code, error_message = extract_oauth_authorization_code(redirected_url)
     if not success:
         return {'success': False, 'error': error_message}
@@ -120,6 +135,19 @@ def update_account_authorization_for_reauth(account_id: int, client_id: str, ref
 def api_get_oauth_auth_url():
     """生成 OAuth 授权 URL"""
     import urllib.parse
+
+    config_error = validate_oauth_runtime_config()
+    if config_error:
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                "OAUTH_CONFIG_MISSING",
+                "OAuth 配置缺失",
+                "ConfigurationError",
+                500,
+                config_error
+            )
+        }), 500
 
     base_auth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
     params = {

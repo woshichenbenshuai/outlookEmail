@@ -17,11 +17,8 @@ if TYPE_CHECKING:
 
 # ==================== Graph OAuth 自动提取 ====================
 
-GRAPH_EXTRACT_CLIENT_ID = os.getenv(
-    "GRAPH_EXTRACT_CLIENT_ID",
-    "d71dd6f2-e632-4f47-a039-0144127715b6",
-)
-GRAPH_EXTRACT_REDIRECT_URI = os.getenv("GRAPH_EXTRACT_REDIRECT_URI", "http://localhost")
+GRAPH_EXTRACT_CLIENT_ID = os.getenv("GRAPH_EXTRACT_CLIENT_ID", "").strip() or OAUTH_CLIENT_ID
+GRAPH_EXTRACT_REDIRECT_URI = os.getenv("GRAPH_EXTRACT_REDIRECT_URI", "").strip() or OAUTH_REDIRECT_URI
 GRAPH_EXTRACT_SCOPE = os.getenv(
     "GRAPH_EXTRACT_SCOPE",
     "offline_access https://graph.microsoft.com/Mail.Read",
@@ -116,6 +113,13 @@ def extract_graph_refresh_token(
     session_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """使用纯 HTTP OAuth2 授权码流程提取 Microsoft Graph refresh_token。"""
+    if not str(client_id or '').strip() or not str(redirect_uri or '').strip():
+        return make_graph_oauth_response(
+            False,
+            "OAuth 配置缺失",
+            "请设置 OAUTH_CLIENT_ID 和 OAUTH_REDIRECT_URI，或显式设置 GRAPH_EXTRACT_CLIENT_ID 和 GRAPH_EXTRACT_REDIRECT_URI"
+        )
+
     try:
         session = session_factory() if session_factory else requests.Session()
         session.trust_env = True

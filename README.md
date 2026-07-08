@@ -110,7 +110,7 @@ docker-compose up -d
 可选环境变量 `DOCKER_UPDATE_STATUS_TIMEOUT` 用于单独控制状态查询和容器 inspect 的超时时间（秒），不影响实际更新任务的 `DOCKER_UPDATE_TIMEOUT`。
 如果当前 `latest` / `main` / `dev` 标签没有新的镜像可拉取，界面会显示本次没有应用更新，而不是误报为更新失败。
 
-如果想让界面里的「获取 Token」使用自己的 Azure 应用，请同时设置 `OAUTH_CLIENT_ID` 和 `OAUTH_REDIRECT_URI`。这两个值会用于生成 Microsoft 授权链接和换取 Refresh Token；换取成功后界面返回的 Client ID 需要和 Refresh Token 一起导入账号。未设置时会使用项目内置的默认 Client ID 和默认回调地址 `http://localhost:8080`。
+界面里的「获取 Token」必须显式配置 `OAUTH_CLIENT_ID` 和 `OAUTH_REDIRECT_URI`。这两个值会用于生成 Microsoft 授权链接和换取 Refresh Token；换取成功后界面返回的 Client ID 需要和 Refresh Token 一起导入账号。未配置时 OAuth 助手会返回配置缺失错误，不再使用内置默认 Client ID。
 
 ```yaml
 version: '3.8'
@@ -131,9 +131,8 @@ services:
       - DOCKER_UPDATE_CONTAINER=outlook-mail-reader
       # 可选：在较新的 Docker daemon / socket 代理环境中显式指定 API 版本
       # - DOCKER_UPDATE_API_VERSION=1.52
-      # 可选：让界面 OAuth 助手使用你自己的 Azure 应用
-      # - OAUTH_CLIENT_ID=your-azure-application-client-id
-      # - OAUTH_REDIRECT_URI=http://localhost:8080
+      - OAUTH_CLIENT_ID=your-azure-application-client-id
+      - OAUTH_REDIRECT_URI=http://localhost:8080
     restart: unless-stopped
 ```
 
@@ -242,14 +241,14 @@ Web 应用采用四栏式布局设计：
 
 ## 📖 使用说明
 
-### 1. 获取 OAuth2 凭证（这一步非必须，买的账号如果是带令牌的可以跳过这一步; 项目本身也内置了默认的客户端id，如果忽略这一步则使用的是默认客户端id，就可以直接从本节的步骤5开始）
+### 1. 获取 OAuth2 凭证（这一步非必须，买的账号如果是带令牌的可以跳过这一步；如果使用界面 OAuth 助手，则必须先配置自己的客户端 ID）
 
 要使用本工具，您需要获取以下 OAuth2 凭证：
 
 1. **Client ID** - Microsoft Azure 应用注册的客户端 ID
 2. **Refresh Token** - OAuth2 刷新令牌
 
-界面中的 OAuth2 助手会读取服务启动时的 `OAUTH_CLIENT_ID` 和 `OAUTH_REDIRECT_URI`。如果你在 Docker / Docker Compose 里配置了自己的值，授权链接和换取 Token 都会使用这些值；如果没有配置，则使用项目内置默认值。账号导入时，Client ID 要和同一次授权换出的 Refresh Token 配套使用。
+界面中的 OAuth2 助手会读取服务启动时的 `OAUTH_CLIENT_ID` 和 `OAUTH_REDIRECT_URI`。授权链接和换取 Token 都会使用这两个显式配置值；如果没有配置，OAuth 助手会返回配置缺失错误。账号导入时，Client ID 要和同一次授权换出的 Refresh Token 配套使用。
 
 #### 步骤 1：注册 Azure 应用（这一步看目前的情况得E3 或者 E5 或者其他的开发者账号才能创建）
 
