@@ -1,4 +1,4 @@
-        /* global accountPaginationState, accountsCache, clearEmailSelection, closeModal, copyTextToClipboard, currentAccount, currentAccountListSource, currentEmailDetail, currentGroupId, deleteAccount, getSelectedForwardChannels, handleApiError, hideModal, invalidateAccountCaches, isTempEmailGroup, loadAccountsByGroup, loadGroups, loadTags, refreshVisibleAccountList, renderEmailList, selectedEmailIds, setModalVisible, showModal, showToast, startSelectedAccountExport, updateBatchActionBar */
+        /* global accountPaginationState, accountsCache, clearEmailSelection, closeModal, copyTextToClipboard, currentAccount, currentAccountListSource, currentEmailDetail, currentGroupId, deleteAccount, getSelectedForwardChannels, handleApiError, hideModal, invalidateAccountCaches, isTempEmailGroup, loadAccountsByGroup, loadGroups, loadTags, refreshVisibleAccountList, renderEmailList, selectedEmailIds, setModalVisible, showModal, showToast, startSelectedAccountExport, syncAccountMoreActiveDot, updateBatchActionBar */
 
         // ==================== 批量操作 ====================
 
@@ -19,14 +19,26 @@
         function setAccountSelectionMode(enabled) {
             accountSelectionMode = !!enabled;
             document.getElementById('accountPanel')?.classList.toggle('account-selection-mode', accountSelectionMode);
-            document.querySelectorAll('.account-selection-mode-btn').forEach(button => {
-                button.classList.toggle('active', accountSelectionMode);
-                button.setAttribute('aria-pressed', accountSelectionMode ? 'true' : 'false');
-                button.title = accountSelectionMode ? '退出批量选择' : '批量选择';
-            });
+            syncAccountSelectionMenuItem();
+            if (typeof syncAccountMoreActiveDot === 'function') {
+                syncAccountMoreActiveDot();
+            }
             if (!accountSelectionMode) {
                 accountSelectionDragState = null;
             }
+        }
+
+        function syncAccountSelectionMenuItem() {
+            const label = accountSelectionMode ? '退出批量选择' : '批量选择';
+            document.querySelectorAll('.account-menu-item--selection').forEach(item => {
+                item.classList.toggle('active', accountSelectionMode);
+                item.setAttribute('aria-pressed', accountSelectionMode ? 'true' : 'false');
+                item.title = label;
+                const labelEl = item.querySelector('.account-menu-item-label');
+                if (labelEl) {
+                    labelEl.textContent = label;
+                }
+            });
         }
 
         function toggleAccountSelectionMode() {
@@ -217,6 +229,7 @@
             const countSpan = document.getElementById('selectedCount');
             const selectAllBtn = document.getElementById('accountSelectAllBtn');
             const batchRefreshBtn = document.getElementById('batchRefreshTokensBtn');
+            const batchOutlookAutoAuthBtn = document.getElementById('batchOutlookAutoAuthBtn');
             const batchCopyBtn = document.getElementById('batchCopyEmailsBtn');
             const batchExportBtn = document.getElementById('batchExportAccountsBtn');
             const batchEnableForwardingBtn = document.getElementById('batchEnableForwardingBtn');
@@ -228,6 +241,7 @@
             const batchDeleteBtn = document.getElementById('batchDeleteAccountsBtn');
             const panel = document.getElementById('accountPanel');
             const refreshableChecked = checked.filter(cb => cb.dataset.refreshable === 'true');
+            const autoAuthChecked = checked.filter(cb => (cb.dataset.accountType || 'outlook') !== 'imap');
             const enableForwardingChecked = checked.filter(cb => cb.dataset.forwardEnabled !== 'true');
             const disableForwardingChecked = checked.filter(cb => cb.dataset.forwardEnabled === 'true');
             const isForwardingUpdating = batchEnableForwardingBtn?.dataset.loading === 'true'
@@ -241,6 +255,7 @@
                 : '';
 
             if (batchRefreshBtn) batchRefreshBtn.style.display = isTempContext ? 'none' : 'inline-flex';
+            if (batchOutlookAutoAuthBtn) batchOutlookAutoAuthBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchExportBtn) batchExportBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchEnableForwardingBtn) batchEnableForwardingBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchDisableForwardingBtn) batchDisableForwardingBtn.style.display = isTempContext ? 'none' : 'inline-flex';
@@ -275,6 +290,18 @@
                         batchRefreshBtn.textContent = refreshableChecked.length > 0
                             ? `刷新 Token${refreshableChecked.length !== checked.length ? ` (${refreshableChecked.length})` : ''}`
                             : '刷新 Token';
+                    }
+                }
+                if (batchOutlookAutoAuthBtn) {
+                    const isQueueing = batchOutlookAutoAuthBtn.dataset.loading === 'true';
+                    batchOutlookAutoAuthBtn.disabled = autoAuthChecked.length === 0 || isQueueing;
+                    batchOutlookAutoAuthBtn.title = autoAuthChecked.length === 0
+                        ? '所选账号中没有可加入自动授权的 Outlook 账号'
+                        : '将所选 Outlook 账号加入自动化授权队列';
+                    if (!isQueueing) {
+                        batchOutlookAutoAuthBtn.textContent = autoAuthChecked.length > 0
+                            ? `加入自动授权${autoAuthChecked.length !== checked.length ? ` (${autoAuthChecked.length})` : ''}`
+                            : '加入自动授权';
                     }
                 }
                 if (batchCopyBtn) {
@@ -337,6 +364,12 @@
                     batchRefreshBtn.textContent = '刷新 Token';
                     batchRefreshBtn.title = '';
                 }
+                if (batchOutlookAutoAuthBtn) {
+                    batchOutlookAutoAuthBtn.disabled = false;
+                    batchOutlookAutoAuthBtn.dataset.loading = 'false';
+                    batchOutlookAutoAuthBtn.textContent = '加入自动授权';
+                    batchOutlookAutoAuthBtn.title = '';
+                }
                 if (batchCopyBtn) {
                     batchCopyBtn.disabled = false;
                     batchCopyBtn.dataset.loading = 'false';
@@ -372,6 +405,7 @@
                     batchDeleteBtn.textContent = '删除';
                 }
             }
+            syncAccountStatusBatchControls(getMainAccountBatchSelectionContext());
         }
 
         let activeAccountBatchSelectionContext = null;
@@ -433,8 +467,11 @@
                     copy: document.getElementById('batchCopyEmailsBtn'),
                     export: document.getElementById('batchExportAccountsBtn'),
                     refresh: document.getElementById('batchRefreshTokensBtn'),
+                    outlookAutoAuth: document.getElementById('batchOutlookAutoAuthBtn'),
                     enableForwarding: document.getElementById('batchEnableForwardingBtn'),
                     disableForwarding: document.getElementById('batchDisableForwardingBtn'),
+                    enableAccounts: document.getElementById('batchEnableAccountsBtn'),
+                    disableAccounts: document.getElementById('batchDisableAccountsBtn'),
                     proxy: document.getElementById('batchProxyBtn'),
                     delete: document.getElementById('batchDeleteAccountsBtn'),
                 },
@@ -535,6 +572,74 @@
         function updateAccountBatchControls(context = getCurrentAccountBatchSelectionContext()) {
             if (typeof context.updateControls === 'function') {
                 context.updateControls();
+            }
+        }
+
+        function syncAccountStatusBatchControls(context, isBusy = false) {
+            const accounts = getAccountBatchSelectedAccounts(context);
+            const buttons = [
+                [getAccountBatchButton(context, 'enableAccounts'), 'active', '启用账号'],
+                [getAccountBatchButton(context, 'disableAccounts'), 'inactive', '停用账号'],
+            ];
+            const isUpdating = buttons.some(([button]) => button?.dataset.loading === 'true');
+            buttons.forEach(([button, status, label]) => {
+                if (!button) return;
+                const eligibleCount = accounts.filter(account => (account.status || 'active') !== status).length;
+                button.style.display = context.isTempContext ? 'none' : 'inline-flex';
+                button.disabled = context.isTempContext || eligibleCount === 0 || isBusy || isUpdating;
+                button.title = accounts.length && !eligibleCount ? `所选账号无需${label}` : '';
+                if (button.dataset.loading !== 'true') {
+                    button.textContent = eligibleCount > 0 && eligibleCount !== accounts.length
+                        ? `${label} (${eligibleCount})` : label;
+                }
+            });
+        }
+
+        async function updateStatusForSelectedAccounts(targetStatus) {
+            const context = getCurrentAccountBatchSelectionContext();
+            const button = getAccountBatchButton(context, targetStatus === 'active' ? 'enableAccounts' : 'disableAccounts');
+            if (!button || button.disabled || context.isTempContext) return;
+            const accountIds = getAccountBatchSelectedIds(context);
+            if (!accountIds.length) return;
+            const actionLabel = targetStatus === 'active' ? '启用' : '停用';
+            const hint = targetStatus === 'inactive'
+                ? '账号凭据和项目记录会保留，停用后不再参与新领取、Token 刷新和自动转发，可在主页批量启用恢复。'
+                : '恢复后账号可重新参与领取、Token 刷新和已配置的自动转发。';
+            if (!(await showConfirmModal(`确定要${actionLabel}所选 ${accountIds.length} 个账号吗？已处于目标状态的账号会自动跳过。${hint}`, {
+                title: `批量${actionLabel}账号`, confirmText: `确认${actionLabel}`, danger: targetStatus === 'inactive',
+            }))) return;
+
+            button.dataset.loading = 'true';
+            button.disabled = true;
+            button.textContent = `${actionLabel}中...`;
+            updateAccountBatchControls(context);
+            try {
+                const response = await fetch('/api/accounts/batch-update-status', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ account_ids: accountIds, status: targetStatus }),
+                });
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    handleApiError(data, `批量${actionLabel}失败`);
+                    return;
+                }
+                if (currentAccountSummary && (data.updated_accounts || []).some(account => Number(account.id) === Number(currentAccountSummary.id))) {
+                    currentAccountSummary = { ...currentAccountSummary, status: targetStatus };
+                    if (typeof updateGraphSendMailAvailability === 'function') {
+                        updateGraphSendMailAvailability();
+                    }
+                }
+                showToast(data.message || `已${actionLabel} ${data.updated_count} 个账号`, 'success');
+                await afterSuccessfulAccountBatchMutation(context);
+                if (context.source === 'main-account-list' && typeof loadRefreshStats === 'function') {
+                    await loadRefreshStats();
+                }
+            } catch (error) {
+                showToast(`批量${actionLabel}失败`, 'error');
+            } finally {
+                button.dataset.loading = 'false';
+                updateAccountBatchControls(context);
             }
         }
 
@@ -651,6 +756,60 @@
             startSelectedAccountExport(accountIds);
         }
 
+        async function queueSelectedAccountsForOutlookAutoAuth() {
+            const context = getCurrentAccountBatchSelectionContext();
+            const btn = getAccountBatchButton(context, 'outlookAutoAuth');
+            if (!btn || btn.disabled) return;
+            if (context.isTempContext) {
+                showToast('临时邮箱不支持加入自动授权', 'error');
+                return;
+            }
+
+            const eligibleAccounts = getAccountBatchSelectedAccounts(context)
+                .filter(account => String(account.account_type || 'outlook').toLowerCase() !== 'imap');
+            const accountIds = eligibleAccounts
+                .map(account => normalizeAccountBatchId(account.id))
+                .filter(Number.isFinite);
+
+            if (!accountIds.length) {
+                showToast('所选账号中没有可加入自动授权的 Outlook 账号', 'error');
+                return;
+            }
+            if (!(await showConfirmModal(
+                `确定将所选 ${accountIds.length} 个 Outlook 账号加入自动授权队列吗？`,
+                { title: '批量加入自动授权', confirmText: '确认加入', danger: false }
+            ))) {
+                return;
+            }
+
+            btn.disabled = true;
+            btn.dataset.loading = 'true';
+            btn.textContent = '入队中...';
+
+            try {
+                const response = await fetch('/api/accounts/batch-outlook-auto-auth', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ account_ids: accountIds }),
+                });
+                const data = await response.json();
+                if (!data.success) {
+                    handleApiError(data, '批量加入自动授权失败');
+                    return;
+                }
+                showToast(data.message || `已处理 ${accountIds.length} 个账号`, 'success');
+                const modal = document.getElementById('outlookUploadAccountsModal');
+                if (modal && modal.classList.contains('show') && typeof loadUploadAccounts === 'function') {
+                    loadUploadAccounts();
+                }
+            } catch (error) {
+                showToast('批量加入自动授权失败: ' + error.message, 'error');
+            } finally {
+                btn.dataset.loading = 'false';
+                updateAccountBatchControls(context);
+            }
+        }
+
         async function refreshSelectedAccounts() {
             const context = getCurrentAccountBatchSelectionContext();
             const btn = getAccountBatchButton(context, 'refresh');
@@ -691,8 +850,11 @@
                 }
 
                 const toastType = data.failed_count > 0 || data.skipped_count > 0 ? 'warning' : 'success';
+                const rotationSummary = typeof data.rotated_count === 'number'
+                    ? `（Token 已更新 ${data.rotated_count}，未轮换 ${data.unrotated_count}）`
+                    : '';
                 showToast(
-                    `批量刷新完成：成功 ${data.success_count}，失败 ${data.failed_count}，跳过 ${data.skipped_count}`,
+                    `批量刷新完成：成功 ${data.success_count}${rotationSummary}，失败 ${data.failed_count}，跳过 ${data.skipped_count}`,
                     toastType
                 );
 

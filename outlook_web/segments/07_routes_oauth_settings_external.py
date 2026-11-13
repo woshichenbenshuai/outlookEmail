@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import time
 
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     # These segmented files are executed into the shared `web_outlook_app`
@@ -184,7 +184,8 @@ def api_reauthorize_account(account_id):
     db = get_db()
     account = db.execute(
         '''
-        SELECT id, email, client_id, refresh_token, group_id, account_type, provider
+        SELECT id, email, client_id, refresh_token, group_id, account_type, provider, authorization_type,
+               proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
         FROM accounts
         WHERE id = ?
         ''',
@@ -251,7 +252,8 @@ def api_reauthorize_account(account_id):
 
     refreshed_account = db.execute(
         '''
-        SELECT id, email, client_id, refresh_token, group_id, account_type, provider
+        SELECT id, email, client_id, refresh_token, group_id, account_type, provider, authorization_type,
+               proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
         FROM accounts
         WHERE id = ?
         ''',
@@ -268,7 +270,8 @@ def api_reauthorize_account(account_id):
             'validation': {
                 'success': True,
                 'status': 'success',
-                'message': validation_result.get('message') or 'Token 刷新成功'
+                'message': validation_result.get('message') or 'Token 刷新成功',
+                'authorization_type': validation_result.get('authorization_type') or '',
             }
         })
 
@@ -613,6 +616,8 @@ def api_get_settings():
     settings['login_username'] = get_login_username()
     # 返回解密后的对外 API Key
     settings['external_api_key'] = get_external_api_key()
+    # 返回对外 API Key 权限级别（未配置时默认 readonly）
+    settings['external_api_key_permission'] = get_external_api_key_permission()
     # 返回 DuckMail 设置
     settings['duckmail_base_url'] = get_duckmail_base_url()
     settings['duckmail_api_key'] = get_duckmail_api_key()
@@ -634,6 +639,8 @@ def api_get_settings():
     settings['show_account_created_at'] = get_setting('show_account_created_at', 'true')
     settings['show_account_sort_order'] = get_setting('show_account_sort_order', 'false')
     settings['show_group_id'] = get_setting('show_group_id', 'true')
+    settings['show_project_management'] = get_setting('show_project_management', 'false')
+    settings['mail_fetch_timeout_seconds'] = str(get_mail_fetch_timeout_seconds())
     settings['normal_mail_local_retention_enabled'] = get_setting(
         'normal_mail_local_retention_enabled',
         'false',
@@ -654,6 +661,7 @@ def api_get_settings():
     )
     settings['forward_email_window_minutes'] = get_setting('forward_email_window_minutes', '0')
     settings['forward_include_junkemail'] = get_setting('forward_include_junkemail', 'false')
+    settings['forward_keywords'] = get_setting('forward_keywords', '')
     settings['email_forward_recipient'] = get_setting('email_forward_recipient', '')
     settings['smtp_host'] = get_setting('smtp_host', '')
     settings['smtp_port'] = get_setting('smtp_port', '465')
@@ -665,8 +673,12 @@ def api_get_settings():
     settings['smtp_use_ssl'] = get_setting('smtp_use_ssl', 'true')
     settings['telegram_bot_token'] = get_setting_decrypted('telegram_bot_token', '')
     settings['telegram_chat_id'] = get_setting('telegram_chat_id', '')
+    settings['telegram_topic_id'] = get_setting('telegram_topic_id', '')
     settings['telegram_proxy_url'] = get_setting('telegram_proxy_url', '')
     settings['wecom_webhook_url'] = get_setting_decrypted('wecom_webhook_url', '')
+    for key in ('feishu_webhook_url', 'feishu_sign_secret'):
+        settings.pop(key, None)
+        settings[f'{key}_configured'] = bool(get_setting_decrypted(key, ''))
     settings['webdav_backup_enabled'] = get_setting('webdav_backup_enabled', 'false')
     settings['webdav_backup_url'] = get_setting('webdav_backup_url', '')
     settings['webdav_backup_username'] = get_setting('webdav_backup_username', '')
@@ -697,6 +709,24 @@ def api_update_settings():
     data = request.json or {}
     updated = []
     errors = []
+
+    feishu_fields = {
+        'feishu_webhook_url': 'webhook_url',
+        'feishu_sign_secret': 'sign_secret',
+        'feishu_clear_sign_secret': 'clear_sign_secret',
+    }
+    feishu_draft = {field: data[key] for key, field in feishu_fields.items() if key in data}
+    if feishu_draft or 'forward_channels' in data:
+        channels = (
+            normalize_forward_channel_settings(data['forward_channels'])
+            if 'forward_channels' in data else get_forward_channels()
+        )
+        try:
+            feishu_config = resolve_feishu_forward_config(
+                feishu_draft, require_webhook=FORWARD_CHANNEL_FEISHU_SETTING in channels,
+            )
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)})
 
     if 'login_username' in data:
         new_username = str(data['login_username'] or '').strip()
@@ -741,19 +771,26 @@ def api_update_settings():
             if cron_error:
                 return jsonify({'success': False, 'error': cron_error})
 
-    # 更新登录密码
+    # 更新登录密码：必须验证当前密码；成功后轮换会话版本，使其他已登录会话失效
     if 'login_password' in data:
-        new_password = data['login_password'].strip()
+        new_password = str(data.get('login_password') or '').strip()
         if new_password:
             if len(new_password) < 8:
-                errors.append('密码长度至少为 8 位')
-            else:
-                # 哈希新密码
-                hashed_password = hash_password(new_password)
-                if set_setting('login_password', hashed_password):
-                    updated.append('登录密码')
-                else:
-                    errors.append('更新登录密码失败')
+                return jsonify({'success': False, 'error': '密码长度至少为 8 位'})
+            current_password = str(data.get('current_login_password') or '')
+            if not current_password:
+                return jsonify({'success': False, 'error': '修改登录密码需要验证当前密码'})
+            if not verify_login_password(current_password):
+                return jsonify({'success': False, 'error': '当前登录密码错误'})
+            hashed_password = hash_password(new_password)
+            if not set_setting('login_password', hashed_password):
+                return jsonify({'success': False, 'error': '更新登录密码失败'})
+            new_session_version = rotate_login_session_version()
+            # 当前改密会话继续有效，其余旧会话在下次请求时失效
+            session['logged_in'] = True
+            session.permanent = True
+            bind_login_session_version(new_session_version)
+            updated.append('登录密码')
 
     # 更新 GPTMail API Key
     if 'gptmail_api_key' in data:
@@ -868,6 +905,16 @@ def api_update_settings():
         else:
             errors.append('组ID展示必须是 true 或 false')
 
+    if 'show_project_management' in data:
+        show_project_management = str(data['show_project_management']).lower()
+        if show_project_management in ('true', 'false'):
+            if set_setting('show_project_management', show_project_management):
+                updated.append('项目管理入口展示')
+            else:
+                errors.append('更新项目管理入口展示失败')
+        else:
+            errors.append('项目管理入口展示必须是 true 或 false')
+
     if 'normal_mail_local_retention_enabled' in data:
         retention_enabled = str(data['normal_mail_local_retention_enabled']).strip().lower()
         if retention_enabled in ('true', 'false'):
@@ -901,6 +948,16 @@ def api_update_settings():
         else:
             if set_setting('external_api_key', ''):
                 updated.append('对外 API Key（已清空）')
+
+    # 更新对外 API Key 权限
+    if 'external_api_key_permission' in data:
+        new_permission = str(data.get('external_api_key_permission') or '').strip().lower()
+        if new_permission not in EXTERNAL_API_KEY_PERMISSIONS:
+            return jsonify({'success': False, 'error': '对外 API Key 权限必须是 readonly 或 readwrite'}), 400
+        if set_setting('external_api_key_permission', new_permission):
+            updated.append('对外 API Key 权限')
+        else:
+            errors.append('更新对外 API Key 权限失败')
 
     # 更新 DuckMail 设置
     if 'duckmail_base_url' in data:
@@ -1064,6 +1121,14 @@ def api_update_settings():
         except ValueError:
             errors.append('转发邮件时间范围必须是数字')
 
+    if 'forward_keywords' in data:
+        if not isinstance(data['forward_keywords'], str):
+            errors.append('转发关键词必须为文本，每行一个关键词')
+        elif set_setting('forward_keywords', '\n'.join(normalize_forward_keywords(data['forward_keywords']))):
+            updated.append('转发关键词筛选')
+        else:
+            errors.append('保存转发关键词筛选失败')
+
     if 'forward_include_junkemail' in data:
         include_junk = str(data['forward_include_junkemail']).lower()
         if include_junk in ('true', 'false'):
@@ -1073,6 +1138,17 @@ def api_update_settings():
                 errors.append('保存转发垃圾箱邮件失败')
         else:
             errors.append('转发垃圾箱邮件必须是 true 或 false')
+
+    if MAIL_FETCH_TIMEOUT_SETTING_KEY in data:
+        mail_fetch_timeout_seconds = parse_mail_fetch_timeout_seconds(data[MAIL_FETCH_TIMEOUT_SETTING_KEY])
+        if mail_fetch_timeout_seconds is None:
+            errors.append(
+                f'邮件获取超时必须在 {MAIL_FETCH_TIMEOUT_MIN_SECONDS}-{MAIL_FETCH_TIMEOUT_MAX_SECONDS} 秒之间'
+            )
+        elif set_setting(MAIL_FETCH_TIMEOUT_SETTING_KEY, str(mail_fetch_timeout_seconds)):
+            updated.append('邮件获取超时')
+        else:
+            errors.append('保存邮件获取超时失败')
 
     if 'forward_channels' in data:
         forward_channels = normalize_forward_channel_settings(data['forward_channels'])
@@ -1157,6 +1233,12 @@ def api_update_settings():
         else:
             errors.append('保存 Telegram Chat ID 失败')
 
+    if 'telegram_topic_id' in data:
+        if set_setting('telegram_topic_id', data['telegram_topic_id'].strip()):
+            updated.append('Telegram Topic ID')
+        else:
+            errors.append('保存 Telegram Topic ID 失败')
+
     if 'telegram_proxy_url' in data:
         if set_setting('telegram_proxy_url', data['telegram_proxy_url'].strip()):
             updated.append('Telegram 代理')
@@ -1168,6 +1250,15 @@ def api_update_settings():
             updated.append('企业微信 Webhook')
         else:
             errors.append('保存企业微信 Webhook 失败')
+
+    if feishu_draft:
+        for key, field in feishu_fields.items():
+            if field == 'clear_sign_secret':
+                continue
+            if feishu_draft.get(field) or (field == 'sign_secret' and feishu_draft.get('clear_sign_secret')):
+                if not set_setting_encrypted(key, feishu_config[field]):
+                    errors.append('保存飞书配置失败')
+        updated.append('飞书配置')
 
     if 'webdav_backup_enabled' in data:
         enabled = normalize_bool_setting_value(data['webdav_backup_enabled'])
@@ -1207,6 +1298,12 @@ def api_update_settings():
 
     if errors:
         return jsonify({'success': False, 'error': '；'.join(errors)})
+
+    forwarding_keys = {'forward_channels', 'forward_keywords', 'feishu_clear_sign_secret'} | {
+        key for mapping in forwarding_store.LEGACY_FIELDS.values() for key in mapping.values()
+    }
+    if forwarding_keys.intersection(data):
+        sync_legacy_forwarding()
 
     if updated:
         return jsonify({'success': True, 'message': f'已更新：{", ".join(updated)}'})
@@ -1433,9 +1530,19 @@ def api_external_upload_outlook():
 def api_list_outlook_upload_accounts():
     """分页查询外部上传的 Outlook 账号，供前端弹框表格展示。"""
     page = parse_non_negative_int(request.args.get('page', 1), 1) or 1
-    page_size = parse_non_negative_int(request.args.get('page_size', 20), 20, 200)
+    page_size = parse_non_negative_int(
+        request.args.get('page_size', UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE),
+        UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE,
+        UPLOAD_ACCOUNTS_MAX_PAGE_SIZE,
+    )
     keyword = str(request.args.get('keyword', '') or '').strip()
-    result = query_upload_accounts_page(page=page, page_size=page_size, keyword=keyword)
+    auth_status = str(request.args.get('auth_status', 'all') or 'all').strip().lower()
+    result = query_upload_accounts_page(
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        auth_status=auth_status,
+    )
     return jsonify({'success': True, **result})
 
 
@@ -1447,13 +1554,23 @@ def api_add_outlook_upload_account():
     email = str(data.get('email', '') or '').strip()
     password = str(data.get('password', '') or '').strip()
     remark = str(data.get('remark', '') or '').strip()
+    group_id = data.get('group_id')
+    proxy_url = str(data.get('proxy_url', '') or '').strip()
+    tag_ids = data.get('tag_ids')
 
     if not email:
         return jsonify({'success': False, 'error': '邮箱不能为空'}), 400
     if not password:
         return jsonify({'success': False, 'error': '密码不能为空'}), 400
 
-    result = add_upload_account(email, password, remark)
+    result = add_upload_account(
+        email,
+        password,
+        remark,
+        group_id=group_id,
+        proxy_url=proxy_url,
+        tag_ids=tag_ids,
+    )
     db = get_db()
     db.commit()
 
@@ -1463,6 +1580,45 @@ def api_add_outlook_upload_account():
         return jsonify({'success': False, 'error': '该邮箱已存在'}), 400
     else:
         return jsonify({'success': False, 'error': '邮箱格式无效'}), 400
+
+
+@app.route('/api/outlook-upload-accounts/<int:account_id>', methods=['PUT'])
+@login_required
+def api_update_outlook_upload_account(account_id):
+    """更新指定 ID 的外部上传账号（邮箱 / 密码 / 备注）。
+
+    请求体字段都可选；password 留空表示保持原密码；email/remark 不传入则保持原值。
+    """
+    data = request.get_json(silent=True) or {}
+    email = data.get('email')
+    password = data.get('password')
+    remark = data.get('remark')
+
+    if email is not None:
+        email = str(email).strip()
+    if password is not None:
+        password = str(password)
+    if remark is not None:
+        remark = str(remark).strip()
+
+    result = update_upload_account(
+        account_id,
+        email=email,
+        password=password,
+        remark=remark,
+    )
+    status = result.get('status')
+    if status == 'updated':
+        db = get_db()
+        db.commit()
+        return jsonify({'success': True, 'message': '修改成功', 'account': result})
+    if status == 'not_found':
+        return jsonify({'success': False, 'error': '账号不存在'}), 404
+    if status == 'duplicate':
+        return jsonify({'success': False, 'error': '该邮箱已存在'}), 400
+    if status == 'invalid':
+        return jsonify({'success': False, 'error': '邮箱格式无效'}), 400
+    return jsonify({'success': False, 'error': '修改失败'}), 400
 
 
 @app.route('/api/outlook-upload-accounts/<int:account_id>', methods=['DELETE'])
@@ -1476,3 +1632,230 @@ def api_delete_outlook_upload_account(account_id):
         return jsonify({'success': True, 'message': '删除成功'})
     else:
         return jsonify({'success': False, 'error': '账号不存在'}), 404
+
+
+@app.route('/api/outlook-upload-accounts/batch-delete', methods=['POST'])
+@login_required
+def api_batch_delete_outlook_upload_accounts():
+    """批量删除 Outlook 上传账号。"""
+    data = request.get_json(silent=True) or {}
+    account_ids = normalize_account_ids(data.get('account_ids') or [])
+    if not account_ids:
+        return jsonify({'success': False, 'error': '请选择要删除的账号'}), 400
+
+    summary = delete_upload_accounts_bulk(account_ids)
+    get_db().commit()
+    return jsonify({
+        'success': True,
+        'message': f"已删除 {summary['deleted']} 个账号",
+        **summary,
+    })
+
+
+@app.route('/api/outlook-upload-accounts/export-selected', methods=['POST'])
+@login_required
+def api_export_selected_upload_accounts():
+    """导出选中的 Outlook 上传账号为 TXT 文件（需要二次验证）"""
+    data = request.get_json(silent=True) or {}
+    account_ids = normalize_account_ids(data.get('account_ids') or [])
+    verify_token = data.get('verify_token')
+
+    # 检查二次验证token（使用内存存储）
+    if not verify_token or verify_token not in export_verify_tokens:
+        return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
+
+    token_data = export_verify_tokens[verify_token]
+
+    # 检查是否过期
+    if token_data['expires'] < time.time():
+        del export_verify_tokens[verify_token]
+        return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
+
+    # 清除验证token（一次性使用）
+    del export_verify_tokens[verify_token]
+
+    if not account_ids:
+        return jsonify({'success': False, 'error': '请选择要导出的账号'}), 400
+
+    # 查询上传账号
+    db = get_db()
+    placeholders = ','.join('?' * len(account_ids))
+    rows = db.execute(
+        f'''SELECT u.id, u.email, u.password,
+                   COALESCE(a.client_id, '') AS client_id,
+                   COALESCE(a.refresh_token, '') AS refresh_token
+            FROM outlook_upload_accounts u
+            LEFT JOIN accounts a ON a.email = u.email AND a.account_type = 'outlook'
+            WHERE u.id IN ({placeholders})''',
+        account_ids
+    ).fetchall()
+
+    if not rows:
+        return jsonify({'success': False, 'error': '选中的账号不存在或没有可导出的上传账号'})
+
+    # 格式化导出内容
+    lines = []
+    for row in rows:
+        email = str(row['email'] or '')
+        password = get_upload_account_plain_password(row, tolerate_decrypt_error=True)
+        client_id = str(row['client_id'] or '')
+        # refresh_token 在库中以 'enc:' 密文存储；导出必须解密成明文，否则外部
+        # 消费方拿到的是无法使用的密文。与 password 一致：解密失败时留空而不是
+        # 把密文泄漏到导出文件里。
+        try:
+            refresh_token = decrypt_data(str(row['refresh_token'] or ''))
+        except RuntimeError:
+            refresh_token = ''
+        lines.append(f"{email}----{password}----{client_id}----{refresh_token}")
+
+    content = '\n'.join(lines)
+
+    log_audit(
+        'export',
+        'selected_upload_accounts',
+        ','.join(map(str, account_ids)),
+        f"导出选中的 {len(rows)} 个上传账号"
+    )
+
+    from datetime import datetime
+    from urllib.parse import quote
+    filename = f"upload_accounts_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+    encoded_filename = quote(filename)
+
+    return Response(
+        content,
+        mimetype='text/plain',
+        headers={
+            'Content-Disposition': f"attachment; filename*=UTF-8''{encoded_filename}",
+            'Content-Type': 'text/plain; charset=utf-8'
+        }
+    )
+
+
+def _queue_formal_account_for_auto_auth(account_id: int) -> Dict[str, Any]:
+    """将单个正式账号加入自动授权队列；返回结果字典（含 success）。"""
+    account = get_account_by_id(account_id)
+    if not account:
+        return {
+            'success': False,
+            'account_id': account_id,
+            'error': '账号不存在',
+            'error_code': 'ACCOUNT_NOT_FOUND',
+        }
+
+    account_type = str(account.get('account_type') or 'outlook').lower()
+    if account_type == 'imap':
+        return {
+            'success': False,
+            'account_id': account_id,
+            'email': str(account.get('email') or ''),
+            'error': 'IMAP 账号不支持加入 Outlook 自动化授权',
+            'error_code': 'ACCOUNT_AUTO_AUTH_UNSUPPORTED',
+        }
+
+    email = str(account.get('email') or '').strip()
+    password = str(account.get('password') or '').strip()
+    if not email or not password:
+        return {
+            'success': False,
+            'account_id': account_id,
+            'email': email,
+            'error': '账号密码为空或无法解密，请先在编辑中设置密码',
+            'error_code': 'ACCOUNT_PASSWORD_MISSING',
+        }
+
+    remark = str(account.get('remark') or '').strip()
+    group_id = account.get('group_id') or DEFAULT_GROUP_ID
+    proxy_url = str(account.get('proxy_url') or '').strip()
+    tag_ids = [tag.get('id') for tag in get_account_tags(account_id)]
+    result = upsert_upload_account_for_auto_auth(
+        email,
+        password,
+        remark,
+        group_id=group_id,
+        proxy_url=proxy_url,
+        tag_ids=tag_ids,
+    )
+    if result['status'] == 'invalid':
+        return {
+            'success': False,
+            'account_id': account_id,
+            'email': email,
+            'error': '邮箱或密码无效，无法加入自动授权',
+            'error_code': 'ACCOUNT_AUTO_AUTH_INVALID',
+        }
+
+    return {
+        'success': True,
+        'account_id': account_id,
+        'upload_account_id': result['id'],
+        'email': result['email'],
+        'status': result['status'],
+    }
+
+
+@app.route('/api/accounts/<int:account_id>/outlook-auto-auth', methods=['POST'])
+@login_required
+def api_queue_account_for_outlook_auto_auth(account_id):
+    """将已有 Outlook 正式账号加入 Outlook 自动化授权队列。
+
+    从服务端读取正式账号邮箱和密码，调用显式重新入队 helper 写入
+    outlook_upload_accounts。不返回密码。
+    """
+    result = _queue_formal_account_for_auto_auth(account_id)
+    if not result.get('success'):
+        error_code = result.get('error_code') or 'ACCOUNT_AUTO_AUTH_FAILED'
+        status_code = 404 if error_code == 'ACCOUNT_NOT_FOUND' else 400
+        return jsonify({
+            'success': False,
+            'error': build_error_payload(
+                error_code,
+                result.get('error') or '加入自动授权失败',
+                'NotFoundError' if status_code == 404 else 'ValidationError',
+                status_code,
+                f"account_id={account_id}",
+            ),
+        }), status_code
+
+    get_db().commit()
+    return jsonify({
+        'success': True,
+        'message': '已加入自动授权' if result['status'] == 'added' else '已重新加入自动授权',
+        'upload_account_id': result['upload_account_id'],
+        'email': result['email'],
+        'status': result['status'],
+    })
+
+
+@app.route('/api/accounts/batch-outlook-auto-auth', methods=['POST'])
+@login_required
+def api_batch_queue_accounts_for_outlook_auto_auth():
+    """批量将正式 Outlook 账号加入自动化授权队列。"""
+    data = request.get_json(silent=True) or {}
+    account_ids = normalize_account_ids(data.get('account_ids') or [])
+    if not account_ids:
+        return jsonify({'success': False, 'error': '请选择要加入自动授权的账号'}), 400
+
+    results: List[Dict[str, Any]] = []
+    added = updated = failed = 0
+    for account_id in account_ids:
+        outcome = _queue_formal_account_for_auto_auth(account_id)
+        results.append(outcome)
+        if not outcome.get('success'):
+            failed += 1
+            continue
+        if outcome.get('status') == 'updated':
+            updated += 1
+        else:
+            added += 1
+
+    get_db().commit()
+    return jsonify({
+        'success': True,
+        'message': f'已处理 {len(account_ids)} 个账号：新增 {added}，重新入队 {updated}，失败 {failed}',
+        'total': len(account_ids),
+        'added': added,
+        'updated': updated,
+        'failed': failed,
+        'results': results,
+    })

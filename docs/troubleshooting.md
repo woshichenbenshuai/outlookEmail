@@ -69,6 +69,18 @@ docker-compose up -d
 2. **检查 API 权限** - 确保已添加所需的 API 权限
 3. **查看详细错误** - 打开浏览器开发者工具（F12），查看 Network 标签
 
+### IMAP 取信缓慢
+
+日志中的 `[imap]` 记录使用同一 `request_id` 串联一次列表或正文请求，`operation=list/detail` 区分操作。查看 `stage` 和 `elapsed_ms` 可定位耗时：
+
+- `connect`：DNS、TCP、TLS 和服务器问候。
+- `login`、`identify`、`select`、`search`：认证、客户端标识、文件夹选择和邮件搜索。
+- `fetch`、`parse`：网络拉取和邮件解析。
+- `logout`、`total`：关闭连接和总耗时。
+- Outlook IMAP 列表另有 `token` 阶段，用于刷新 OAuth 令牌。
+
+`fetch_commands`、`response_bytes`、`message_count` 分别显示拉取命令数、响应字节数和邮件数量；日志不包含密码、令牌或邮件内容。正常分页列表只批量获取邮件头和附件结构；正文在点开邮件时读取。服务器明确拒绝批量请求时，会记录 `batch_rejected` 并回退到逐封读取邮件头。
+
 ### 502 错误（Nginx）
 
 **原因：** 应用未正常启动或端口配置错误
@@ -98,7 +110,7 @@ sudo systemctl reload nginx
 
    如果使用 Windows `exe`，程序会在首次启动时自动生成并保存固定 `SECRET_KEY`，不要删除对应数据目录下的密钥文件。
 
-2. 默认 Session 有效期为 7 天，重启应用不会导致 Session 失效（使用固定 SECRET_KEY）
+2. Web 登录默认有效期为 30 天，也可以在登录页选择 7 天、90 天、180 天或永久有效；重启应用不会导致 Session 失效（使用固定 SECRET_KEY）
 
 ### 数据库锁定错误
 
@@ -126,7 +138,28 @@ A: 使用内置 OAuth2 助手：点击「获取 Token」→「生成授权链接
 A: 点击「临时邮箱」分组 → 「生成临时邮箱」→ 选择邮箱 →「获取邮件」
 
 ### Q: 如何修改登录密码？
-A: (1) Web 界面：「⚙️ 设置」中修改 (2) 环境变量：`LOGIN_PASSWORD`
+A: **还记得当前密码时**，在 Web 界面「⚙️ 设置」中修改（须填写当前密码）。环境变量 `LOGIN_PASSWORD` **仅在首次初始化**（数据库尚无 `login_password`）时写入默认值；应用已运行并写过库之后，只改 env **不会**覆盖当前登录密码。
+
+### Q: 忘记 Web 登录密码怎么办？
+A: 使用官方重置脚本（**不需要**旧密码，需要能访问数据库/容器的主机权限）：
+
+```bash
+# 建议先停止服务（非强制），并确认 DATABASE_PATH（默认 data/outlook_accounts.db）
+python scripts/reset_login_password.py
+
+# Docker 示例（容器名按实际修改；必须 -it 以进入交互终端）
+docker exec -it outlook-mail-reader python scripts/reset_login_password.py
+# 若 compose 服务名为 outlook-mail：
+# docker exec -it outlook-mail python scripts/reset_login_password.py
+```
+
+按提示输入并确认新密码（至少 8 位）。成功后：
+
+- 用**新密码**登录；既有 Web / 扩展会话会失效
+- 密码保存在数据库 `settings.login_password`（bcrypt），**不是**靠改 `LOGIN_PASSWORD` 环境变量恢复
+- 脚本不支持 `--password` 或管道传入密码，须在交互 TTY 中运行
+
+更完整的安全边界说明见 [security.md](./security.md)。
 
 ### Q: 数据存储在哪里？
 A: SQLite 数据库 `data/outlook_accounts.db`，建议定期备份

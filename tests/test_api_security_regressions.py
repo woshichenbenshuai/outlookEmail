@@ -2,6 +2,7 @@ import importlib
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 os.environ.setdefault('SECRET_KEY', '0123456789abcdef0123456789abcdef')
@@ -14,6 +15,9 @@ web_outlook_app = importlib.import_module('web_outlook_app')
 
 class ApiSecurityRegressionTests(unittest.TestCase):
     def setUp(self):
+        config = web_outlook_app.app.config
+        previous_csrf = {key: config.get(key) for key in ('WTF_CSRF_ENABLED', 'WTF_CSRF_CHECK_DEFAULT')}
+        self.addCleanup(config.update, previous_csrf)
         self.client = web_outlook_app.app.test_client()
         web_outlook_app.app.config['WTF_CSRF_ENABLED'] = False
         web_outlook_app.app.config['WTF_CSRF_CHECK_DEFAULT'] = False
@@ -34,6 +38,29 @@ class ApiSecurityRegressionTests(unittest.TestCase):
         payload = response.get_json()
         self.assertFalse(payload['success'])
         self.assertTrue(payload.get('need_login'))
+
+    def test_login_requires_username_with_session_duration(self):
+        with patch.object(web_outlook_app, 'get_login_username', return_value='private-admin'), \
+             patch.object(web_outlook_app, 'verify_login_password', return_value=True), \
+             patch.object(web_outlook_app, 'check_rate_limit', return_value=(True, 0)):
+            rejected = self.client.post('/login', json={'password': 'valid-password', 'session_duration_days': 7})
+            self.assertFalse(rejected.get_json()['success'])
+            accepted = self.client.post('/login', json={
+                'username': 'private-admin', 'password': 'valid-password', 'session_duration_days': 7,
+            })
+            self.assertTrue(accepted.get_json()['success'])
+            with self.client.session_transaction() as session:
+                self.assertTrue(session['logged_in'])
+                self.assertIn(web_outlook_app.LOGIN_SESSION_EXPIRATION_KEY, session)
+        web_outlook_app.login_attempts.clear()
+
+    def test_oauth_helper_requires_explicit_client_configuration(self):
+        self._login()
+        with patch.object(web_outlook_app, 'OAUTH_CLIENT_ID', ''):
+            result = self.client.get('/api/oauth/auth-url')
+        self.assertEqual(result.status_code, 500)
+        self.assertFalse(result.get_json()['success'])
+        self.assertEqual(result.get_json()['error']['code'], 'OAUTH_CONFIG_MISSING')
 
     def test_external_emails_requires_api_key(self):
         response = self.client.get('/api/external/emails?email=user@example.com')

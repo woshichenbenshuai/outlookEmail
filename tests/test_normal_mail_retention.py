@@ -88,6 +88,20 @@ class NormalMailRetentionTests(unittest.TestCase):
             'has_more': False,
         }
 
+    def test_header_only_sync_preserves_existing_preview(self):
+        item = self._remote_list_result()['emails'][1]
+        with self.app.app_context():
+            web_outlook_app.upsert_retained_normal_mail_list_items(self.account, 'inbox', [item])
+            web_outlook_app.upsert_retained_normal_mail_list_items(
+                self.account, 'inbox', [{**item, 'body_preview': '', 'is_read': False}]
+            )
+            row = web_outlook_app.get_db().execute(
+                'SELECT body_preview, is_read FROM retained_normal_mail_messages WHERE provider_message_id = ?',
+                (item['id'],),
+            ).fetchone()
+        self.assertEqual(row['body_preview'], 'Inbox preview')
+        self.assertEqual(row['is_read'], 0)
+
     def test_retention_enabled_setting_uses_process_cache(self):
         with self.app.app_context():
             web_outlook_app.clear_normal_mail_local_retention_enabled_cache()
@@ -689,14 +703,20 @@ class NormalMailRetentionTests(unittest.TestCase):
                 self.assertFalse(payload['success'])
                 self.assertEqual(payload['error'], '参数不完整')
 
-    def test_delete_emails_imap_uses_imap_oauth_token_and_remains_unsupported(self):
+    def test_delete_emails_imap_uses_imap_oauth_token_and_expunges(self):
         with patch.object(web_outlook_app, 'get_access_token_graph') as graph_token_mock, \
              patch.object(web_outlook_app, 'get_access_token_imap', return_value='imap-token') as imap_token_mock, \
-             patch.object(web_outlook_app.imaplib, 'IMAP4_SSL') as imap_mock:
+             patch.object(web_outlook_app.imaplib, 'IMAP4_SSL') as imap_mock, \
+             patch.object(web_outlook_app, 'resolve_imap_folder', return_value=('INBOX', {})) as resolve_folder_mock, \
+             patch.object(
+                 web_outlook_app,
+                 'store_imap_message_flags',
+                 return_value=(True, 'uid', [{'mode': 'uid', 'status': 'OK'}]),
+             ) as store_flags_mock:
             graph_token_mock.side_effect = AssertionError('Graph token helper should not be used for IMAP delete')
             connection = imap_mock.return_value
             connection.authenticate.return_value = ('OK', [b'Authenticated'])
-            connection.select.return_value = ('OK', [b'1'])
+            connection.expunge.return_value = ('OK', [None])
 
             result = web_outlook_app.delete_emails_imap(
                 'retained@example.com',
@@ -706,10 +726,12 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'imap.example.com',
                 'socks5://proxy.example:1080',
                 ['socks5://fallback.example:1080'],
+                items=[{'id': 'uid-1', 'folder': 'inbox', 'id_mode': 'uid'}],
             )
 
-        self.assertFalse(result['success'])
-        self.assertEqual(result['error'], 'IMAP 删除暂不支持 (ID 格式不兼容)')
+        self.assertTrue(result['success'])
+        self.assertEqual(result['success_count'], 1)
+        self.assertEqual(result['deleted_ids'], ['uid-1'])
         graph_token_mock.assert_not_called()
         imap_token_mock.assert_called_once_with(
             'client-id',
@@ -723,7 +745,61 @@ class NormalMailRetentionTests(unittest.TestCase):
             timeout=web_outlook_app.IMAP_TIMEOUT,
         )
         connection.authenticate.assert_called_once()
-        connection.select.assert_called_once_with('INBOX')
+        resolve_folder_mock.assert_called_once()
+        store_flags_mock.assert_called_once()
+        self.assertEqual(store_flags_mock.call_args.kwargs.get('flags'), r'(\Deleted)')
+        connection.expunge.assert_called_once_with()
+
+    def test_delete_emails_imap_account_uses_generic_imap_delete(self):
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM accounts')
+            db.commit()
+            added = web_outlook_app.add_account(
+                'imap-user@example.com',
+                'password',
+                '',
+                '',
+                group_id=1,
+                account_type='imap',
+                provider='custom',
+                imap_host='imap.example.com',
+                imap_port=993,
+                imap_password='imap-pass',
+            )
+            self.assertTrue(added)
+
+        remote_result = {
+            'success': True,
+            'success_count': 1,
+            'failed_count': 0,
+            'deleted_ids': ['uid-42'],
+            'updated_ids': ['uid-42'],
+            'errors': [],
+        }
+        with patch.object(web_outlook_app, 'delete_emails_graph') as graph_delete_mock, \
+             patch.object(
+                 web_outlook_app,
+                 'delete_emails_imap_generic_result',
+                 return_value=remote_result,
+             ) as generic_delete_mock:
+            graph_delete_mock.side_effect = AssertionError('Graph delete should not be used for IMAP accounts')
+            response = self.client.post(
+                '/api/emails/delete',
+                json={
+                    'email': 'imap-user@example.com',
+                    'method': 'imap',
+                    'folder': 'inbox',
+                    'items': [{'id': 'uid-42', 'folder': 'inbox', 'id_mode': 'uid'}],
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['deleted_ids'], ['uid-42'])
+        generic_delete_mock.assert_called_once()
+        graph_delete_mock.assert_not_called()
 
     def test_retained_action_row_counts_are_cumulative(self):
         with self.app.app_context():
@@ -1344,7 +1420,11 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'false',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=graph_detail) as detail_mock, \
+        with patch.object(
+            web_outlook_app,
+            'get_email_detail_graph_result',
+            return_value={'success': True, 'detail': graph_detail},
+        ) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=attachments) as attachments_mock:
             response = self.client.get(
                 '/api/email/retained@example.com/graph-detail-1?method=graph&folder=inbox&id_mode=graph'
@@ -1374,7 +1454,11 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'true',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=graph_detail) as detail_mock, \
+        with patch.object(
+            web_outlook_app,
+            'get_email_detail_graph_result',
+            return_value={'success': True, 'detail': graph_detail},
+        ) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=attachments) as attachments_mock:
             response = self.client.get(
                 '/api/email/retained@example.com/graph-detail-1?method=graph&folder=inbox&id_mode=graph'
@@ -1402,7 +1486,11 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'true',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=graph_detail) as detail_mock, \
+        with patch.object(
+            web_outlook_app,
+            'get_email_detail_graph_result',
+            return_value={'success': True, 'detail': graph_detail},
+        ) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=attachments) as attachments_mock:
             response = self.client.get(
                 '/api/email/retained@example.com/graph-detail-1'
@@ -1432,7 +1520,11 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'false',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=graph_detail) as detail_mock, \
+        with patch.object(
+            web_outlook_app,
+            'get_email_detail_graph_result',
+            return_value={'success': True, 'detail': graph_detail},
+        ) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=[]) as attachments_mock:
             response = self.client.get(
                 '/api/email/retained@example.com/cached-detail-1'
@@ -1456,8 +1548,8 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'true',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph') as graph_mock, \
-             patch.object(web_outlook_app, 'get_email_detail_imap') as oauth_imap_mock, \
+        with patch.object(web_outlook_app, 'get_email_detail_graph_result') as graph_mock, \
+             patch.object(web_outlook_app, 'get_email_detail_imap_result') as oauth_imap_mock, \
              patch.object(web_outlook_app, 'get_email_detail_imap_generic_result') as generic_imap_mock:
             graph_mock.side_effect = AssertionError('Graph detail helper should not be called')
             oauth_imap_mock.side_effect = AssertionError('OAuth IMAP detail helper should not be called')
@@ -1497,7 +1589,11 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'true',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', return_value=graph_detail) as detail_mock, \
+        with patch.object(
+            web_outlook_app,
+            'get_email_detail_graph_result',
+            return_value={'success': True, 'detail': graph_detail},
+        ) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=attachments) as attachments_mock:
             response = self.client.get(
                 '/api/email/retained@example.com/graph-detail-1'
@@ -1525,8 +1621,8 @@ class NormalMailRetentionTests(unittest.TestCase):
                 'true',
             ))
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph') as graph_mock, \
-             patch.object(web_outlook_app, 'get_email_detail_imap') as oauth_imap_mock, \
+        with patch.object(web_outlook_app, 'get_email_detail_graph_result') as graph_mock, \
+             patch.object(web_outlook_app, 'get_email_detail_imap_result') as oauth_imap_mock, \
              patch.object(web_outlook_app, 'get_email_detail_imap_generic_result') as generic_imap_mock:
             graph_mock.side_effect = AssertionError('Graph detail helper should not be called')
             oauth_imap_mock.side_effect = AssertionError('OAuth IMAP detail helper should not be called')
@@ -1557,7 +1653,7 @@ class NormalMailRetentionTests(unittest.TestCase):
             ))
             web_outlook_app.upsert_retained_normal_mail_list_items(self.account, 'inbox', items)
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph') as detail_mock, \
+        with patch.object(web_outlook_app, 'get_email_detail_graph_result') as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph') as attachments_mock:
             response = self.client.post(
                 '/api/emails/retain-bodies',
@@ -1595,17 +1691,20 @@ class NormalMailRetentionTests(unittest.TestCase):
 
         def graph_detail(client_id, refresh_token, message_id, proxy_url, fallback_proxy_urls):
             return {
-                'id': message_id,
-                'subject': f'Detail {message_id}',
-                'from': {'emailAddress': {'address': f'{message_id}@example.com'}},
-                'toRecipients': [{'emailAddress': {'address': 'reader@example.com'}}],
-                'ccRecipients': [],
-                'receivedDateTime': '2026-05-27T05:00:00Z',
-                'hasAttachments': False,
-                'body': {'contentType': 'html', 'content': f'<p>Body {message_id}</p>'},
+                'success': True,
+                'detail': {
+                    'id': message_id,
+                    'subject': f'Detail {message_id}',
+                    'from': {'emailAddress': {'address': f'{message_id}@example.com'}},
+                    'toRecipients': [{'emailAddress': {'address': 'reader@example.com'}}],
+                    'ccRecipients': [],
+                    'receivedDateTime': '2026-05-27T05:00:00Z',
+                    'hasAttachments': False,
+                    'body': {'contentType': 'html', 'content': f'<p>Body {message_id}</p>'},
+                },
             }
 
-        with patch.object(web_outlook_app, 'get_email_detail_graph', side_effect=graph_detail) as detail_mock, \
+        with patch.object(web_outlook_app, 'get_email_detail_graph_result', side_effect=graph_detail) as detail_mock, \
              patch.object(web_outlook_app, 'get_email_attachments_graph', return_value=[]) as attachments_mock:
             response = self.client.post(
                 '/api/emails/retain-bodies',

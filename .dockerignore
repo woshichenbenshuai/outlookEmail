@@ -24,9 +24,19 @@ ENV/
 .gitignore
 
 # 数据库文件（使用 volume 挂载）
+data/
 *.db
 *.sqlite
 *.sqlite3
+
+# 本地配置、诊断工具和测试数据不应进入镜像
+.env
+.env.*
+!.env.example
+.tmp/
+.test_tmp/
+.pytest_cache/
+.codex/
 
 # 日志
 *.log

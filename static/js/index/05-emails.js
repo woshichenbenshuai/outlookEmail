@@ -1,4 +1,4 @@
-        /* global EMAIL_DETAIL_REQUEST_TIMEOUT_MS, EMAIL_LIST_REQUEST_TIMEOUT_MS, adjustIframeHeight, applyEmailListCache, closeMobilePanels, closeNavbarActionsMenu, copyCurrentEmail, currentAccount, currentEmailDetail, currentEmailId, currentEmails, currentFolder, currentMethod, currentSkip, emailListCache, escapeHtml, fetchWithTimeout, formatDate, getEmailListCacheEntry, getFolderDisplayName, getNextEmailSkipFromCache, handleApiError, hasMoreEmails, invalidateEmailListCache, isNormalMailLocalRetentionEnabled, isTempEmailGroup, isTimeoutAbortError, loadCloudflareGlobalMessages, mergeFolderSummaries, normalizeFolderSummaries, renderCloudflareGlobalFilterBar, renderEmptyStateMarkup, scheduleEmailListLoadCheck, showMobileEmailDetail, showToast, updateMobileContext, updateModalBodyState */
+        /* global EMAIL_DETAIL_REQUEST_TIMEOUT_MS, EMAIL_LIST_REQUEST_TIMEOUT_MS, adjustIframeHeight, applyEmailListCache, closeMobilePanels, closeNavbarActionsMenu, copyCurrentEmail, currentAccount, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentFolder, currentMethod, currentSkip, emailListCache, escapeHtml, fetchWithTimeout, formatDate, getEmailListCacheEntry, getFolderDisplayName, getNextEmailSkipFromCache, handleApiError, hasMoreEmails, hideModal, invalidateEmailListCache, isNormalMailLocalRetentionEnabled, isTempEmailGroup, isTimeoutAbortError, loadCloudflareGlobalMessages, mergeFolderSummaries, normalizeFolderSummaries, renderCloudflareGlobalFilterBar, renderEmptyStateMarkup, scheduleEmailListLoadCheck, showEmailFetchErrorModal, showMobileEmailDetail, showModal, showReauthorizeAccountModal, showToast, updateMobileContext, updateModalBodyState */
 
         // ==================== 邮件相关 ====================
 
@@ -8,9 +8,278 @@
 
         const backgroundMailboxSyncs = new Map();
         const pendingNewMailSyncs = new Map();
+        const BACKGROUND_MAIL_ERROR_MODAL_COOLDOWN_MS = 5 * 60 * 1000;
+        let lastBackgroundMailErrorModal = { key: '', shownAt: 0 };
         const normalDetailIframeResizeResources = { timers: [], observer: null };
         const fullscreenIframeResizeResources = { timers: [], observer: null };
         const NEW_EMAIL_HIGHLIGHT_CLEAR_DELAY_MS = 3500;
+        const GRAPH_SEND_MAIL_REQUEST_TIMEOUT_MS = 45000;
+        const GRAPH_SEND_MAIL_RECIPIENT_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        let graphSendMailAccountSnapshot = null;
+        let isGraphSendMailSubmitting = false;
+
+        function getGraphSendMailCandidate() {
+            const account = currentAccountSummary;
+            const accountId = Number(account?.id || 0);
+            const accountEmail = String(account?.email || '').trim();
+            const currentEmail = String(currentAccount || '').trim();
+            if (
+                isTempEmailGroup
+                || !Number.isInteger(accountId)
+                || accountId <= 0
+                || !accountEmail
+                || accountEmail.toLowerCase() !== currentEmail.toLowerCase()
+                || String(account?.account_type || '').toLowerCase() !== 'outlook'
+                || String(account?.provider || '').toLowerCase() !== 'outlook'
+                || String(account?.authorization_type || '').toLowerCase() === 'imap'
+                || String(account?.status || '').toLowerCase() !== 'active'
+            ) {
+                return null;
+            }
+            return { id: accountId, email: accountEmail };
+        }
+
+        function updateGraphSendMailAvailability() {
+            const button = document.getElementById('composeGraphMailBtn');
+            const available = !!getGraphSendMailCandidate();
+            if (button) {
+                button.hidden = !available;
+                button.disabled = !available || isGraphSendMailSubmitting;
+            }
+            return available;
+        }
+
+        function parseGraphSendMailRecipients(value) {
+            const rawRecipients = String(value || '').split(/[,;\n，；]+/)
+                .map(recipient => recipient.trim())
+                .filter(Boolean);
+            if (!rawRecipients.length) {
+                return { recipients: [], error: '请至少填写一个收件人' };
+            }
+
+            const recipients = [];
+            const seenRecipients = new Set();
+            for (const rawRecipient of rawRecipients) {
+                if (!GRAPH_SEND_MAIL_RECIPIENT_PATTERN.test(rawRecipient)) {
+                    return { recipients: [], error: '请填写有效的收件人邮箱地址' };
+                }
+                const normalizedRecipient = rawRecipient.toLowerCase();
+                if (!seenRecipients.has(normalizedRecipient)) {
+                    seenRecipients.add(normalizedRecipient);
+                    recipients.push(normalizedRecipient);
+                }
+            }
+            return { recipients, error: '' };
+        }
+
+        function setGraphSendMailValidation(message = '') {
+            const validation = document.getElementById('graphSendMailRecipientsError');
+            const input = document.getElementById('graphSendMailRecipients');
+            if (!validation || !input) {
+                return;
+            }
+            validation.textContent = message;
+            validation.hidden = !message;
+            input.setAttribute('aria-invalid', message ? 'true' : 'false');
+        }
+
+        function validateGraphSendMailRecipients() {
+            const input = document.getElementById('graphSendMailRecipients');
+            const result = parseGraphSendMailRecipients(input?.value || '');
+            setGraphSendMailValidation(result.error);
+            return !result.error;
+        }
+
+        function clearGraphSendMailFeedback() {
+            const status = document.getElementById('graphSendMailStatus');
+            const reauthorizeButton = document.getElementById('graphSendMailReauthorizeBtn');
+            if (status) {
+                status.textContent = '';
+                status.className = 'graph-send-mail-status';
+                status.hidden = true;
+            }
+            if (reauthorizeButton) {
+                reauthorizeButton.hidden = true;
+            }
+        }
+
+        function showGraphSendMailFeedback(message, type = 'error', options = {}) {
+            const status = document.getElementById('graphSendMailStatus');
+            const reauthorizeButton = document.getElementById('graphSendMailReauthorizeBtn');
+            if (status) {
+                status.textContent = message;
+                status.className = `graph-send-mail-status ${type}`;
+                status.hidden = false;
+            }
+            if (reauthorizeButton) {
+                reauthorizeButton.hidden = options.reauthorizationRequired !== true;
+            }
+        }
+
+        function setGraphSendMailSubmitting(submitting) {
+            isGraphSendMailSubmitting = submitting;
+            const submitButton = document.getElementById('graphSendMailSubmitBtn');
+            if (submitButton) {
+                submitButton.disabled = submitting;
+                submitButton.textContent = submitting ? '提交中...' : '提交发送';
+            }
+            updateGraphSendMailAvailability();
+        }
+
+        function resetGraphSendMailFormForAccount(account) {
+            const accountIdInput = document.getElementById('graphSendMailAccountId');
+            const accountEmailInput = document.getElementById('graphSendMailAccountEmail');
+            const recipientsInput = document.getElementById('graphSendMailRecipients');
+            const subjectInput = document.getElementById('graphSendMailSubject');
+            const bodyInput = document.getElementById('graphSendMailBody');
+            const previousAccountId = Number(accountIdInput?.value || 0);
+            const accountChanged = previousAccountId !== account.id;
+            if (accountIdInput) accountIdInput.value = String(account.id);
+            if (accountEmailInput) accountEmailInput.value = account.email;
+            if (accountChanged) {
+                if (recipientsInput) recipientsInput.value = '';
+                if (subjectInput) subjectInput.value = '';
+                if (bodyInput) bodyInput.value = '';
+                setGraphSendMailValidation('');
+            }
+        }
+
+        function openGraphSendMailModal() {
+            const account = getGraphSendMailCandidate();
+            if (!account) {
+                updateGraphSendMailAvailability();
+                showToast('当前账号不支持 Graph 基础发信', 'error');
+                return;
+            }
+            graphSendMailAccountSnapshot = account;
+            resetGraphSendMailFormForAccount(account);
+            clearGraphSendMailFeedback();
+            showModal('graphSendMailModal');
+            document.getElementById('graphSendMailRecipients')?.focus();
+        }
+
+        function hideGraphSendMailModal() {
+            if (isGraphSendMailSubmitting) {
+                showToast('邮件正在提交，请等待结果返回', 'info');
+                return;
+            }
+            hideModal('graphSendMailModal');
+        }
+
+        function isGraphSendMailSnapshotCurrent() {
+            const currentAccount = getGraphSendMailCandidate();
+            return !!(
+                graphSendMailAccountSnapshot
+                && currentAccount
+                && graphSendMailAccountSnapshot.id === currentAccount.id
+                && graphSendMailAccountSnapshot.email.toLowerCase() === currentAccount.email.toLowerCase()
+            );
+        }
+
+        function reauthorizeGraphSendMailAccount() {
+            const account = graphSendMailAccountSnapshot || getGraphSendMailCandidate();
+            if (!account) {
+                showGraphSendMailFeedback('当前账号已变化，请重新选择账号后再授权', 'error');
+                return;
+            }
+            showReauthorizeAccountModal({ id: account.id, email: account.email });
+        }
+
+        function getGraphSendMailFailureFeedback(data, responseStatus) {
+            const error = data?.error && typeof data.error === 'object' ? data.error : {};
+            const code = String(error.code || '');
+            if (code === 'GRAPH_SEND_REAUTH_REQUIRED') {
+                return {
+                    message: '发信权限不足或授权已失效，请重新完成 Graph 授权后再试',
+                    type: 'error',
+                    reauthorizationRequired: true,
+                };
+            }
+            if (code === 'GRAPH_SEND_THROTTLED' || responseStatus === 429) {
+                const retryAfter = Number(data?.retry_after);
+                const waitMessage = Number.isFinite(retryAfter) && retryAfter >= 0
+                    ? `发送请求过于频繁，请在 ${retryAfter} 秒后重试`
+                    : '发送请求过于频繁，请稍后重试';
+                return { message: waitMessage, type: 'warning' };
+            }
+            if (code === 'GRAPH_SEND_RESULT_UNKNOWN') {
+                return {
+                    message: '邮件提交结果不确定，请确认后再决定是否重新发送',
+                    type: 'warning',
+                };
+            }
+            return {
+                message: String(error.message || '邮件提交失败，请检查收件人和账号状态后重试'),
+                type: 'error',
+            };
+        }
+
+        async function sendGraphMail() {
+            if (isGraphSendMailSubmitting) {
+                return;
+            }
+            if (!isGraphSendMailSnapshotCurrent()) {
+                showGraphSendMailFeedback('当前账号已变化，请重新打开写邮件窗口后再提交', 'error');
+                return;
+            }
+
+            const recipientsInput = document.getElementById('graphSendMailRecipients');
+            const subjectInput = document.getElementById('graphSendMailSubject');
+            const bodyInput = document.getElementById('graphSendMailBody');
+            const recipientResult = parseGraphSendMailRecipients(recipientsInput?.value || '');
+            if (recipientResult.error) {
+                setGraphSendMailValidation(recipientResult.error);
+                return;
+            }
+            setGraphSendMailValidation('');
+
+            const subject = String(subjectInput?.value || '');
+            const body = String(bodyInput?.value || '');
+            if (!subject.trim() && !body.trim()) {
+                showGraphSendMailFeedback('主题和正文不能同时为空', 'error');
+                return;
+            }
+            if (/\r|\n/.test(subject)) {
+                showGraphSendMailFeedback('主题不能包含换行符', 'error');
+                return;
+            }
+
+            clearGraphSendMailFeedback();
+            setGraphSendMailSubmitting(true);
+            try {
+                const response = await fetchWithTimeout('/api/outlook/send-mail', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        account_id: graphSendMailAccountSnapshot.id,
+                        recipients: recipientResult.recipients,
+                        subject,
+                        body,
+                    }),
+                    timeoutMs: GRAPH_SEND_MAIL_REQUEST_TIMEOUT_MS,
+                    timeoutMessage: '邮件提交结果不确定，请确认后再决定是否重新发送',
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.status === 202 && data?.success === true && data?.submitted === true) {
+                    if (recipientsInput) recipientsInput.value = '';
+                    if (subjectInput) subjectInput.value = '';
+                    if (bodyInput) bodyInput.value = '';
+                    showGraphSendMailFeedback('邮件已提交发送', 'success');
+                    showToast('邮件已提交发送', 'success');
+                    return;
+                }
+
+                const feedback = getGraphSendMailFailureFeedback(data, response.status);
+                showGraphSendMailFeedback(feedback.message, feedback.type, feedback);
+            } catch (error) {
+                showGraphSendMailFeedback(
+                    '邮件提交结果不确定，请确认后再决定是否重新发送',
+                    'warning',
+                );
+            } finally {
+                setGraphSendMailSubmitting(false);
+            }
+        }
 
         function cleanupIframeResizeResources(resources) {
             (resources.timers || []).forEach(timerId => window.clearTimeout(timerId));
@@ -148,7 +417,10 @@
                 const key = getEmailMessageStableKey(emailItem, fallbackFolder);
                 if (key && indexByKey.has(key)) {
                     const index = indexByKey.get(key);
-                    mergedEmails[index] = { ...mergedEmails[index], ...emailItem };
+                    mergedEmails[index] = {
+                        ...mergedEmails[index], ...emailItem,
+                        body_preview: emailItem.body_preview || mergedEmails[index].body_preview || ''
+                    };
                     return;
                 }
 
@@ -287,7 +559,6 @@
                 }
             }
             scheduleEmailListLoadCheck(80);
-            requestBodyRetentionForNewRows(newlySyncedRows, pending.options.folder);
             if (newlySyncedRows.length > 0) {
                 scheduleNewEmailHighlightClear();
             }
@@ -352,6 +623,46 @@
             }
         }
 
+        function buildBrowserMailFetchError(error) {
+            const isTimeout = isTimeoutAbortError(error);
+            const message = isTimeout
+                ? '网络连接超时：邮件服务未在规定时间内响应，请检查网络、代理和服务地址'
+                : '网络连接失败：浏览器无法连接邮件接口，请检查当前网络、代理和服务是否正常';
+            return {
+                code: isTimeout ? 'MAIL_NETWORK_TIMEOUT' : 'MAIL_NETWORK_FAILED',
+                message,
+                type: error?.name || 'NetworkError',
+                status: isTimeout ? 504 : 0,
+                category: 'network',
+                details: error?.message || String(error || ''),
+                trace_id: '-'
+            };
+        }
+
+        function getFetchErrorMessage(error) {
+            return buildBrowserMailFetchError(error).message;
+        }
+
+        function showBackgroundMailFetchErrorModal(context, details) {
+            const errorFingerprint = Object.entries(details || {}).map(([method, error]) => {
+                const value = error && typeof error === 'object'
+                    ? (error.reason_code || error.code || error.type || error.message || 'unknown')
+                    : String(error || 'unknown');
+                return `${method}:${value}`;
+            }).sort().join('|');
+            const key = `${context?.account || ''}_${context?.folder || ''}:${errorFingerprint}`;
+            const now = Date.now();
+            if (
+                key === lastBackgroundMailErrorModal.key
+                && now - lastBackgroundMailErrorModal.shownAt < BACKGROUND_MAIL_ERROR_MODAL_COOLDOWN_MS
+            ) {
+                return;
+            }
+
+            lastBackgroundMailErrorModal = { key, shownAt: now };
+            showEmailFetchErrorModal(details);
+        }
+
         async function fetchRemoteEmails(email, cacheKey, options = {}) {
             const requestFolder = options.folder || currentFolder;
             const requestMethod = options.method || getRemoteMailboxMethodFallback();
@@ -385,8 +696,12 @@
             if (options.preserveCurrentListOnError === true) {
                 window._lastFetchErrorDetails = fetchErrorDetails;
                 if (!options.context || isCurrentMailboxContext(options.context)) {
-                    setMailSyncStatus('后台同步失败，当前显示的是本地保留邮件');
-                    showToast('后台同步失败，已保留本地邮件列表', 'error');
+                    const errorMessage = data.error?.message
+                        || (typeof data.error === 'string' ? data.error : '')
+                        || '后台同步失败，已保留本地邮件列表';
+                    setMailSyncStatus(`后台同步失败：${errorMessage}`);
+                    showToast(errorMessage, 'error');
+                    showBackgroundMailFetchErrorModal(options.context, fetchErrorDetails);
                 }
                 return false;
             }
@@ -429,8 +744,11 @@
                 preserveCurrentListOnError: true
             }).catch(error => {
                 if (isCurrentMailboxContext(context)) {
-                    setMailSyncStatus('后台同步失败，当前显示的是本地保留邮件');
-                    showToast(isTimeoutAbortError(error) ? '后台同步超时' : '后台同步失败', 'error');
+                    const browserError = buildBrowserMailFetchError(error);
+                    const errorMessage = getFetchErrorMessage(error);
+                    setMailSyncStatus(`后台同步失败：${errorMessage}`);
+                    showToast(errorMessage, 'error');
+                    showBackgroundMailFetchErrorModal(context, { browser: browserError });
                 }
             }).finally(() => {
                 backgroundMailboxSyncs.delete(syncKey);
@@ -473,10 +791,10 @@
                 }
                 await fetchRemoteEmails(email, cacheKey);
             } catch (error) {
-                const errorMessage = isTimeoutAbortError(error)
-                    ? '获取邮件超时，请重试'
-                    : '网络错误，请重试';
+                const browserError = buildBrowserMailFetchError(error);
+                const errorMessage = getFetchErrorMessage(error);
                 setMailSyncStatus('');
+                showEmailFetchErrorModal({ browser: browserError });
                 container.innerHTML = renderEmptyStateMarkup('⚠️', errorMessage, {
                     onAction: 'refreshEmails()',
                     actionTitle: '刷新邮件列表'
@@ -494,8 +812,6 @@
         let pendingReadEmailIds = new Set();
         let isBatchSelectMode = false;
         let highlightedNewEmailKeys = new Set();
-        const requestedBodyRetentionKeys = new Set();
-        const BODY_RETENTION_REQUEST_LIMIT = 5;
 
         function hideNewMailNotice() {
             const notice = document.getElementById('newMailNotice');
@@ -591,62 +907,6 @@
             }
 
             showNewMailNotice(visibleCount, syncKey);
-        }
-
-        function buildBodyRetentionItems(rows, fallbackFolder = currentFolder) {
-            const method = getRemoteMailboxMethodFallback();
-            return (rows || [])
-                .map(emailItem => ({
-                    id: String(emailItem?.id || '').trim(),
-                    folder: String(emailItem?.folder || fallbackFolder || 'inbox'),
-                    id_mode: String(emailItem?.id_mode || '').trim(),
-                    method
-                }))
-                .filter(item => item.id);
-        }
-
-        function getUnrequestedBodyRetentionItems(rows, fallbackFolder = currentFolder) {
-            const items = buildBodyRetentionItems(rows, fallbackFolder);
-            const unrequestedItems = items.filter(item => {
-                const key = getEmailMessageStableKey(item, fallbackFolder);
-                return key && !requestedBodyRetentionKeys.has(key);
-            });
-            return unrequestedItems.slice(0, BODY_RETENTION_REQUEST_LIMIT);
-        }
-
-        function requestBodyRetentionForNewRows(rows, fallbackFolder = currentFolder) {
-            const items = getUnrequestedBodyRetentionItems(rows, fallbackFolder);
-            if (!items.length || !currentAccount || isTempEmailGroup || !isNormalMailLocalRetentionEnabled()) {
-                return;
-            }
-
-            const requestedKeys = items
-                .map(item => getEmailMessageStableKey(item, fallbackFolder))
-                .filter(Boolean);
-            requestedKeys.forEach(key => requestedBodyRetentionKeys.add(key));
-
-            fetch('/api/emails/retain-bodies', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    email: currentAccount,
-                    folder: fallbackFolder,
-                    method: getRemoteMailboxMethodFallback(),
-                    items
-                })
-            }).then(response => {
-                if (!response.ok) {
-                    throw new Error(`Retained body request failed with status ${response.status}`);
-                }
-                return response.json().catch(() => ({ success: true }));
-            }).then(data => {
-                if (data && data.success === false) {
-                    throw new Error(data.error || 'Retained body request failed');
-                }
-            }).catch(error => {
-                requestedKeys.forEach(key => requestedBodyRetentionKeys.delete(key));
-                console.warn('Retained mail body background fetch failed:', error);
-            });
         }
 
         function buildEmailDetailRequestUrl(messageId, folder, selectedEmail = {}) {
@@ -1187,6 +1447,36 @@
             }
         }
 
+        function buildEmailDeleteItems(sourceItems) {
+            return (sourceItems || [])
+                .map(item => {
+                    if (!item) {
+                        return null;
+                    }
+                    if (typeof item !== 'object') {
+                        const messageId = String(item || '').trim();
+                        if (!messageId) {
+                            return null;
+                        }
+                        return {
+                            id: messageId,
+                            folder: currentFolder || 'inbox',
+                            id_mode: ''
+                        };
+                    }
+                    const messageId = String(item.id || item.message_id || '').trim();
+                    if (!messageId) {
+                        return null;
+                    }
+                    return {
+                        id: messageId,
+                        folder: String(item.folder || currentFolder || 'inbox'),
+                        id_mode: String(item.id_mode || item.idMode || '').trim()
+                    };
+                })
+                .filter(Boolean);
+        }
+
         async function confirmBatchDeleteEmails() {
             if (selectedEmailIds.size === 0) return;
 
@@ -1194,7 +1484,7 @@
                 return;
             }
 
-            await deleteEmails(Array.from(selectedEmailIds));
+            await deleteEmails(getSelectedEmailItems());
         }
 
         async function confirmDeleteCurrentEmail() {
@@ -1205,7 +1495,7 @@
                 return;
             }
 
-            await deleteEmails([currentEmailDetail.id]);
+            await deleteEmails([currentEmailDetail]);
         }
 
         function removeDeletedEmailsFromCachedLists(deletedIds, account = currentAccount) {
@@ -1227,7 +1517,12 @@
             });
         }
 
-        async function deleteEmails(ids) {
+        async function deleteEmails(sourceItems) {
+            const items = buildEmailDeleteItems(sourceItems);
+            if (!items.length) {
+                return;
+            }
+
             showToast('正在删除...', 'info');
 
             try {
@@ -1236,16 +1531,28 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         email: currentAccount,
-                        ids: ids
+                        method: getRemoteMailboxMethodFallback(),
+                        folder: currentFolder,
+                        items
                     })
                 });
 
                 const result = await response.json();
+                const deletedIdList = Array.isArray(result.deleted_ids) && result.deleted_ids.length
+                    ? result.deleted_ids
+                    : (Array.isArray(result.updated_ids) ? result.updated_ids : []);
+                const deletedIds = new Set(
+                    (deletedIdList.length ? deletedIdList : (result.success ? items.map(item => item.id) : []))
+                        .map(id => String(id))
+                );
 
-                if (result.success) {
-                    showToast(`成功删除 ${result.success_count} 封邮件`);
+                if (result.success || deletedIds.size > 0) {
+                    if (result.success && result.failed_count === 0) {
+                        showToast(`成功删除 ${result.success_count || deletedIds.size} 封邮件`);
+                    } else if (deletedIds.size > 0) {
+                        showToast(`已删除 ${deletedIds.size} 封，失败 ${result.failed_count || 0} 封`, 'warning');
+                    }
 
-                    const deletedIds = new Set(ids.map(id => String(id)));
                     currentEmails = currentEmails.filter(e => !deletedIds.has(String(e.id)));
                     removeDeletedEmailsFromCachedLists(deletedIds);
                     selectedEmailIds.clear();
@@ -1271,10 +1578,12 @@
                     // If errors
                     if (result.failed_count > 0) {
                         console.warn('Deletion errors:', result.errors);
-                        showToast(`部分删除失败 (${result.failed_count} 封)`, 'warning');
                     }
                 } else {
-                    showToast('删除失败: ' + (result.error || '未知错误'), 'error');
+                    const errorMessage = result.error && result.error.message
+                        ? result.error.message
+                        : (result.error || '未知错误');
+                    showToast('删除失败: ' + errorMessage, 'error');
                 }
             } catch (e) {
                 showToast('网络错误', 'error');
@@ -1338,15 +1647,31 @@
                     }
                 } else {
                     handleApiError(data, '加载邮件详情失败');
+                    const detailErrorMessage = data.error?.message
+                        || (typeof data.error === 'string' ? data.error : '')
+                        || '加载失败';
+                    const hasProtocolDetails = data.details
+                        && typeof data.details === 'object'
+                        && Object.keys(data.details).length > 0;
+                    if (hasProtocolDetails) {
+                        window._lastFetchErrorDetails = data.details;
+                    }
                     container.innerHTML = `
                         <div class="empty-state">
                             <div class="empty-state-icon">⚠️</div>
                             <div class="empty-state-text"></div>
+                            ${hasProtocolDetails ? '<div class="empty-state-actions" style="margin-top:12px;"><a href="javascript:void(0)" class="email-detail-error-link" style="color:#409eff;text-decoration:underline;">点击查看详情</a></div>' : ''}
                         </div>
                     `;
                     const errorText = container.querySelector('.empty-state-text');
                     if (errorText) {
-                        errorText.textContent = data.error && data.error.message ? data.error.message : '加载失败';
+                        errorText.textContent = detailErrorMessage;
+                    }
+                    const detailLink = container.querySelector('.email-detail-error-link');
+                    if (detailLink) {
+                        detailLink.addEventListener('click', () => {
+                            showEmailFetchErrorModal(window._lastFetchErrorDetails);
+                        });
                     }
                 }
             } catch (error) {

@@ -42,7 +42,11 @@ class HierarchicalGroupTests(unittest.TestCase):
             db.execute('DELETE FROM temp_email_messages')
             db.execute('DELETE FROM temp_emails')
             db.execute("DELETE FROM groups WHERE name NOT IN ('默认分组', '临时邮箱')")
-            db.execute("UPDATE groups SET parent_id = NULL, level = 1 WHERE name IN ('默认分组', '临时邮箱')")
+            db.execute(
+                "UPDATE groups SET parent_id = NULL, level = 1, "
+                "proxy_url = '', fallback_proxy_url_1 = '', fallback_proxy_url_2 = '' "
+                "WHERE name IN ('默认分组', '临时邮箱')"
+            )
             db.commit()
 
     def _insert_account(self, email_addr, group_id):
@@ -142,7 +146,10 @@ class HierarchicalGroupTests(unittest.TestCase):
         self.assertFalse(blocked['success'])
         self.assertIn('临时邮箱', blocked['error'])
 
-        created_root = self.client.post('/api/groups', json={'name': '接口根组'}).get_json()
+        created_root = self.client.post(
+            '/api/groups',
+            json={'name': '接口根组', 'description': '接口根组描述'},
+        ).get_json()
         self.assertTrue(created_root['success'])
         root_id = created_root['group_id']
 
@@ -151,7 +158,9 @@ class HierarchicalGroupTests(unittest.TestCase):
         child_id = created_child['group_id']
 
         groups_payload = self.client.get('/api/groups').get_json()
+        root_group = next(group for group in groups_payload['groups'] if group['id'] == root_id)
         child_group = next(group for group in groups_payload['groups'] if group['id'] == child_id)
+        self.assertEqual(root_group['description'], '接口根组描述')
         self.assertEqual(child_group['parent_id'], root_id)
         self.assertEqual(child_group['level'], 2)
         self.assertIn('descendant_account_count', child_group)
@@ -178,6 +187,52 @@ class HierarchicalGroupTests(unittest.TestCase):
             self.assertIn('默认分组', delete_result['error'])
             self.assertIsNotNone(web_outlook_app.get_group_by_id(1))
             self.assertIsNotNone(web_outlook_app.get_group_by_id(parent_id))
+
+    def test_default_group_edit_without_parent_change_succeeds(self):
+        """编辑默认分组时前端会提交 parent_id=null，不应误报「不可移动」。"""
+        with self.app.app_context():
+            ok, err = web_outlook_app.validate_group_move(1, None)
+            self.assertTrue(ok, err)
+
+            updated = web_outlook_app.update_group(
+                1,
+                '默认分组',
+                '未分组的邮箱-已更新',
+                '#666666',
+                proxy_url='socks5h://outlook.{mail}:tok@127.0.0.1:2260',
+                parent_id=None,
+            )
+            self.assertTrue(updated)
+            group = web_outlook_app.get_group_by_id(1)
+            self.assertEqual(group['description'], '未分组的邮箱-已更新')
+            self.assertEqual(group['proxy_url'], 'socks5h://outlook.{mail}:tok@127.0.0.1:2260')
+            self.assertIsNone(group['parent_id'])
+
+        response = self.client.put(
+            '/api/groups/1',
+            json={
+                'name': '默认分组',
+                'description': 'API 编辑描述',
+                'color': '#666666',
+                'proxy_url': 'socks5h://host:1080',
+                'parent_id': None,
+            },
+        )
+        payload = response.get_json()
+        self.assertTrue(payload['success'], payload)
+        self.assertNotIn('不可移动', payload.get('error') or '')
+
+        with self.app.app_context():
+            group = web_outlook_app.get_group_by_id(1)
+            self.assertEqual(group['description'], 'API 编辑描述')
+            self.assertEqual(group['proxy_url'], 'socks5h://host:1080')
+
+        # 真正改父级仍应拒绝
+        with self.app.app_context():
+            parent_id = web_outlook_app.add_group('尝试挂载默认分组')
+            ok, err = web_outlook_app.validate_group_move(1, parent_id)
+            self.assertFalse(ok)
+            self.assertEqual(err, '默认分组不可移动')
 
     def test_project_group_scope_includes_descendant_groups(self):
         with self.app.app_context():
@@ -237,14 +292,20 @@ class HierarchicalGroupTests(unittest.TestCase):
         groups_js = (ROOT_DIR / 'static' / 'js' / 'index' / '02-groups.js').read_text(encoding='utf-8')
         accounts_js = (ROOT_DIR / 'static' / 'js' / 'index' / '04-accounts.js').read_text(encoding='utf-8')
         dialogs_html = (ROOT_DIR / 'templates' / 'partials' / 'index' / 'dialogs-primary.html').read_text(encoding='utf-8')
+        layout_html = (ROOT_DIR / 'templates' / 'partials' / 'index' / 'layout.html').read_text(encoding='utf-8')
         layout_css = (ROOT_DIR / 'static' / 'css' / 'index' / '03-layout.css').read_text(encoding='utf-8')
 
         self.assertIn('function buildGroupTree', groups_js)
         self.assertIn('function renderGroupTree', groups_js)
         self.assertIn('GROUP_COLLAPSED_STORAGE_PREFIX', groups_js)
+        self.assertIn('GROUP_DESCRIPTION_VISIBILITY_STORAGE_KEY', groups_js)
+        self.assertIn('function toggleGroupDescriptionVisibility', groups_js)
+        self.assertIn('showGroupDescriptions && groupDescription', groups_js)
         self.assertIn('parent_id: parentId', groups_js)
         self.assertIn('id="groupParentSelect"', dialogs_html)
+        self.assertIn('id="groupDescriptionVisibilityBtn"', layout_html)
         self.assertIn('.group-item.level-3', layout_css)
+        self.assertIn('.group-description', layout_css)
         self.assertIn('const isMovable = !isSystem && !isDefault', groups_js)
         self.assertIn('group.descendant_account_count ?? group.account_count ?? 0', groups_js)
         self.assertIn('syncExportGroupCheckboxStates', accounts_js)

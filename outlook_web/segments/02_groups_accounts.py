@@ -69,10 +69,10 @@ def load_groups() -> List[Dict]:
     return groups
 
 
-def get_group_by_id(group_id: int) -> Optional[Dict]:
+def get_group_by_id(group_id: int, db=None) -> Optional[Dict]:
     """根据 ID 获取分组"""
-    db = get_db()
-    cursor = db.execute('SELECT * FROM groups WHERE id = ?', (group_id,))
+    database = db or get_db()
+    cursor = database.execute('SELECT * FROM groups WHERE id = ?', (group_id,))
     row = cursor.fetchone()
     return dict(row) if row else None
 
@@ -159,6 +159,13 @@ def validate_group_move(group_id: int, target_parent_id: Optional[int], db=None)
     if not group:
         return False, '分组不存在'
     group_dict = dict(group)
+    try:
+        current_parent_id = normalize_group_parent_id(group_dict.get('parent_id'))
+    except ValueError:
+        current_parent_id = None
+    # 父级未变视为未移动：允许编辑名称/代理等字段（编辑弹窗总会提交 parent_id）
+    if current_parent_id == target_parent_id:
+        return True, ''
     if is_default_group_row(group_dict):
         return False, '默认分组不可移动'
     if is_temp_group_row(group_dict):
@@ -498,14 +505,17 @@ def normalize_tag_filter_values(tag_ids: Any = None) -> List[int]:
     return normalized
 
 
-def build_account_tag_filter_clause(tag_ids: Any = None, include_untagged: bool = False) -> tuple[str, List[Any]]:
+def build_account_tag_filter_clause(tag_ids: Any = None, include_untagged: bool = False,
+                                    exclude_tag_ids: Any = None) -> tuple[str, List[Any]]:
     normalized_tag_ids = normalize_tag_filter_values(tag_ids)
+    normalized_exclude_tag_ids = normalize_tag_filter_values(exclude_tag_ids)
+    include_clauses = []
     clauses = []
     params: List[Any] = []
 
     if normalized_tag_ids:
         placeholders = ','.join('?' * len(normalized_tag_ids))
-        clauses.append(f'''
+        include_clauses.append(f'''
             EXISTS (
                 SELECT 1
                 FROM account_tags at_filter
@@ -516,7 +526,7 @@ def build_account_tag_filter_clause(tag_ids: Any = None, include_untagged: bool 
         params.extend(normalized_tag_ids)
 
     if include_untagged:
-        clauses.append('''
+        include_clauses.append('''
             NOT EXISTS (
                 SELECT 1
                 FROM account_tags at_filter
@@ -524,10 +534,25 @@ def build_account_tag_filter_clause(tag_ids: Any = None, include_untagged: bool 
             )
         ''')
 
+    if include_clauses:
+        clauses.append('(' + ' OR '.join(include_clauses) + ')')
+
+    if normalized_exclude_tag_ids:
+        placeholders = ','.join('?' * len(normalized_exclude_tag_ids))
+        clauses.append(f'''
+            NOT EXISTS (
+                SELECT 1
+                FROM account_tags at_exclude
+                WHERE at_exclude.account_id = a.id
+                  AND at_exclude.tag_id IN ({placeholders})
+            )
+        ''')
+        params.extend(normalized_exclude_tag_ids)
+
     if not clauses:
         return '', []
 
-    return '(' + ' OR '.join(clauses) + ')', params
+    return '(' + ' AND '.join(clauses) + ')', params
 
 
 ACCOUNT_SEARCH_MAX_TERMS = 200
@@ -552,7 +577,8 @@ def normalize_account_search_terms(query: Any) -> List[str]:
 
 def build_account_where_clause(group_id: int = None, query: str = '',
                                tag_ids: Any = None, include_untagged: bool = False,
-                               include_descendants: bool = True) -> tuple[str, List[Any]]:
+                               include_descendants: bool = True,
+                               exclude_tag_ids: Any = None) -> tuple[str, List[Any]]:
     clauses = []
     params: List[Any] = []
 
@@ -579,7 +605,11 @@ def build_account_where_clause(group_id: int = None, query: str = '',
         if search_term_clauses:
             clauses.append('(' + ' OR '.join(search_term_clauses) + ')')
 
-    tag_clause, tag_params = build_account_tag_filter_clause(tag_ids, include_untagged)
+    tag_clause, tag_params = build_account_tag_filter_clause(
+        tag_ids,
+        include_untagged,
+        exclude_tag_ids,
+    )
     if tag_clause:
         clauses.append(tag_clause)
         params.extend(tag_params)
@@ -656,7 +686,8 @@ def serialize_account_rows(rows: List[sqlite3.Row], db=None) -> List[Dict]:
 def load_accounts(group_id: int = None, limit: Any = None, offset: Any = 0,
                   sort_by: Any = 'created_at', sort_order: Any = 'desc',
                   tag_ids: Any = None, include_untagged: bool = False,
-                  include_descendants: bool = True) -> List[Dict]:
+                  include_descendants: bool = True,
+                  exclude_tag_ids: Any = None) -> List[Dict]:
     """从数据库加载邮箱账号"""
     db = get_db()
     normalized_limit, normalized_offset = normalize_account_pagination(limit, offset)
@@ -665,6 +696,7 @@ def load_accounts(group_id: int = None, limit: Any = None, offset: Any = 0,
         tag_ids=tag_ids,
         include_untagged=include_untagged,
         include_descendants=include_descendants,
+        exclude_tag_ids=exclude_tag_ids,
     )
     order_clause = build_account_order_clause(sort_by, sort_order)
     pagination_clause = ''
@@ -686,7 +718,8 @@ def load_accounts(group_id: int = None, limit: Any = None, offset: Any = 0,
 
 def count_accounts(group_id: int = None, query: str = '',
                    tag_ids: Any = None, include_untagged: bool = False,
-                   include_descendants: bool = True) -> int:
+                   include_descendants: bool = True,
+                   exclude_tag_ids: Any = None) -> int:
     db = get_db()
     normalized_query = str(query or '').strip()
     joins = '''
@@ -699,11 +732,12 @@ def count_accounts(group_id: int = None, query: str = '',
             LEFT JOIN tags t ON at.tag_id = t.id
         '''
     where_clause, params = build_account_where_clause(
-        group_id,
-        normalized_query,
-        tag_ids,
-        include_untagged,
-        include_descendants,
+        group_id=group_id,
+        query=normalized_query,
+        tag_ids=tag_ids,
+        include_untagged=include_untagged,
+        include_descendants=include_descendants,
+        exclude_tag_ids=exclude_tag_ids,
     )
     count_expr = 'COUNT(DISTINCT a.id)' if normalized_query else 'COUNT(*)'
     row = db.execute(f'''
@@ -718,7 +752,8 @@ def count_accounts(group_id: int = None, query: str = '',
 def search_account_records(query: str, limit: Any = None, offset: Any = 0,
                            sort_by: Any = 'created_at', sort_order: Any = 'desc',
                            tag_ids: Any = None, include_untagged: bool = False,
-                           group_id: int = None, include_descendants: bool = True) -> List[Dict]:
+                           group_id: int = None, include_descendants: bool = True,
+                           exclude_tag_ids: Any = None) -> List[Dict]:
     db = get_db()
     normalized_limit, normalized_offset = normalize_account_pagination(limit, offset)
     where_clause, params = build_account_where_clause(
@@ -727,6 +762,7 @@ def search_account_records(query: str, limit: Any = None, offset: Any = 0,
         tag_ids=tag_ids,
         include_untagged=include_untagged,
         include_descendants=include_descendants,
+        exclude_tag_ids=exclude_tag_ids,
     )
     order_clause = build_account_order_clause(sort_by, sort_order)
     pagination_clause = ''
@@ -778,6 +814,24 @@ def normalize_account_status(status: Any) -> str:
     if normalized == 'inactive':
         return 'inactive'
     return 'active'
+
+
+def normalize_graph_token_scope(scope: Any) -> str:
+    """归一化账号级 Graph Token scope；空值表示自动（依次回退并记住成功项）。"""
+    normalized = ' '.join(str(scope or '').split())
+    if normalized.lower() in {'auto', 'recommended', '自动'}:
+        return ''
+    return normalized
+
+
+def register_account_graph_token_scope_preference(account: Dict[str, Any]) -> None:
+    """为已解密的账号登记 scope，供页面请求和后台转发共用。"""
+    account['graph_token_scope'] = normalize_graph_token_scope(account.get('graph_token_scope'))
+    register_graph_token_scope_preference(
+        account.get('client_id', ''),
+        account.get('refresh_token', ''),
+        account['graph_token_scope'],
+    )
 
 
 # ==================== 标签管理 ====================
@@ -935,6 +989,10 @@ def validate_account_aliases(account_id: int, primary_email: str, aliases: List[
         if normalized == primary_normalized:
             errors.append(f'别名 {normalized} 不能与主邮箱相同')
             continue
+        if (get_db().execute('SELECT 1 FROM icloud_hme_aliases WHERE address=?', (normalized,)).fetchone()
+                and not get_db().execute('SELECT 1 FROM account_aliases WHERE account_id=? AND LOWER(alias_email)=? AND icloud_alias_id IS NULL', (account_id, normalized)).fetchone()):
+            errors.append(f'别名 {normalized} 由 iCloud 管理，请前往 iCloud 管理修改')
+            continue
         if email_exists_as_primary(normalized, exclude_account_id=account_id):
             errors.append(f'别名 {normalized} 已被其他主邮箱占用')
             continue
@@ -952,12 +1010,15 @@ def validate_account_aliases(account_id: int, primary_email: str, aliases: List[
 
 def replace_account_aliases(account_id: int, primary_email: str, aliases: List[str], db=None) -> tuple[bool, List[str], List[str]]:
     database = db or get_db()
+    managed = {row[0].lower() for row in database.execute(
+        'SELECT alias_email FROM account_aliases WHERE account_id=? AND icloud_alias_id IS NOT NULL', (account_id,))}
+    aliases = [alias for alias in aliases if normalize_email_address(alias) not in managed]
     cleaned_aliases, errors = validate_account_aliases(account_id, primary_email, aliases)
     if errors:
         return False, cleaned_aliases, errors
 
     try:
-        database.execute('DELETE FROM account_aliases WHERE account_id = ?', (account_id,))
+        database.execute('DELETE FROM account_aliases WHERE account_id = ? AND icloud_alias_id IS NULL', (account_id,))
         for alias_email in cleaned_aliases:
             database.execute(
                 '''
@@ -990,6 +1051,7 @@ def resolve_account_record(row: sqlite3.Row, matched_alias: str = '',
         except Exception:
             pass
     account['provider'] = normalize_provider(account.get('provider'), account.get('email', ''))
+    register_account_graph_token_scope_preference(account)
     account['account_type'] = account.get('account_type') or get_provider_meta(
         account['provider'], account.get('email', '')
     ).get('account_type', 'outlook')
@@ -998,6 +1060,54 @@ def resolve_account_record(row: sqlite3.Row, matched_alias: str = '',
     account['requested_email'] = matched_alias or account.get('email', '')
     account['matched_alias'] = matched_alias if matched_alias else ''
     return account
+
+
+def get_account_authorization_type(account: Any) -> str:
+    """读取并归一化 Outlook OAuth 账号首选通道。"""
+    if account is None:
+        return ''
+    if isinstance(account, dict):
+        value = account.get('authorization_type')
+    else:
+        try:
+            value = account['authorization_type']
+        except (KeyError, IndexError, TypeError, AttributeError):
+            value = ''
+    return normalize_outlook_authorization_type(value)
+
+
+def update_account_authorization_type(account_id: int, authorization_type: Any, db=None) -> bool:
+    """按账号 ID 更新授权通道；普通 IMAP 账号始终保持空值。"""
+    normalized = normalize_outlook_authorization_type(authorization_type, strict=True)
+    database = db or get_db()
+    row = database.execute(
+        'SELECT account_type FROM accounts WHERE id = ? LIMIT 1',
+        (account_id,),
+    ).fetchone()
+    if not row:
+        return False
+    if str(row['account_type'] or '').strip().lower() == 'imap':
+        normalized = ''
+    cursor = database.execute(
+        'UPDATE accounts SET authorization_type = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+        (normalized, account_id),
+    )
+    if db is None:
+        database.commit()
+    return int(cursor.rowcount or 0) > 0
+
+
+def record_account_authorization_type(account: Dict[str, Any], authorization_type: Any,
+                                       db=None) -> bool:
+    """持久化并同步内存账号的实际成功通道。"""
+    account_id = int(account.get('id') or 0)
+    if not account_id:
+        return False
+    normalized = normalize_outlook_authorization_type(authorization_type, strict=True)
+    if not update_account_authorization_type(account_id, normalized, db=db):
+        return False
+    account['authorization_type'] = normalized
+    return True
 
 
 def resolve_account_by_address(email_addr: str) -> Optional[Dict]:
@@ -1010,19 +1120,20 @@ def resolve_account_by_address(email_addr: str) -> Optional[Dict]:
     if row:
         return resolve_account_record(row)
 
-    alias_row = db.execute(
-        '''
-        SELECT a.*, aa.alias_email AS matched_alias
-        FROM account_aliases aa
-        JOIN accounts a ON a.id = aa.account_id
-        WHERE LOWER(aa.alias_email) = ?
-        LIMIT 1
-        ''',
-        (normalized,)
-    ).fetchone()
-    if not alias_row:
-        return None
-    return resolve_account_record(alias_row, matched_alias=alias_row['matched_alias'])
+    manual_alias = db.execute('''SELECT a.*, aa.alias_email AS matched_alias FROM account_aliases aa
+        JOIN accounts a ON a.id=aa.account_id WHERE LOWER(aa.alias_email)=? AND aa.icloud_alias_id IS NULL LIMIT 1''', (normalized,)).fetchone()
+    if manual_alias:
+        return resolve_account_record(manual_alias, matched_alias=manual_alias['matched_alias'])
+
+    from outlook_web.icloud_store import ICloudStore
+    context = ICloudStore(db, get_cipher()).resolve(normalized)
+    if context:
+        row = db.execute('SELECT * FROM accounts WHERE id=?', (context['mailbox_account_id'],)).fetchone()
+        account = resolve_account_record(row, matched_alias=normalized)
+        account.update(context)
+        return account
+
+    return None
 
 
 def build_plus_fallback_emails(email_addr: str) -> List[str]:
@@ -1083,8 +1194,41 @@ def resolve_account_for_email_api(email_addr: str) -> Optional[Dict]:
     return None
 
 
-def get_account_proxy_url(account: Optional[Dict[str, Any]]) -> str:
-    proxy_config = get_account_proxy_config(account)
+PROXY_MAIL_PLACEHOLDER = '{mail}'
+
+
+def build_proxy_mail_placeholder_value(email: Any) -> str:
+    """从邮箱生成 {mail} 替换值：local-part 仅保留字母数字并小写。"""
+    raw = str(email or '').strip()
+    if not raw:
+        return ''
+    local_part = raw.split('@', 1)[0]
+    return re.sub(r'[^A-Za-z0-9]', '', local_part).lower()
+
+
+def expand_proxy_url_template(url: Any, email: Any = None) -> str:
+    """运行时展开代理 URL 中的 {mail}；无占位符或无邮箱时原样透传。"""
+    value = str(url or '').strip()
+    if not value or PROXY_MAIL_PLACEHOLDER not in value:
+        return value
+    email_str = str(email or '').strip()
+    if not email_str:
+        return value
+    return value.replace(PROXY_MAIL_PLACEHOLDER, build_proxy_mail_placeholder_value(email_str))
+
+
+def expand_proxy_config(proxy_config: Optional[Dict[str, str]], email: Any = None) -> Dict[str, str]:
+    config = proxy_config or get_empty_proxy_config()
+    return {
+        'proxy_url': expand_proxy_url_template(config.get('proxy_url', ''), email),
+        'fallback_proxy_url_1': expand_proxy_url_template(config.get('fallback_proxy_url_1', ''), email),
+        'fallback_proxy_url_2': expand_proxy_url_template(config.get('fallback_proxy_url_2', ''), email),
+    }
+
+
+def get_account_proxy_url(account: Optional[Dict[str, Any]], db=None) -> str:
+    """出站用主代理（含分组继承与 {mail} 展开）。"""
+    proxy_config = get_account_resolved_proxy_config(account, db=db)
     return proxy_config.get('proxy_url', '') or ''
 
 
@@ -1111,18 +1255,49 @@ def account_has_proxy_override(account: Optional[Dict[str, Any]]) -> bool:
     return any(account_proxy_config.values())
 
 
-def get_account_proxy_config(account: Optional[Dict[str, Any]]) -> Dict[str, str]:
+def get_account_proxy_config(account: Optional[Dict[str, Any]], db=None) -> Dict[str, str]:
+    """存储/编辑用代理配置（不展开 {mail}）。"""
     if account_has_proxy_override(account):
         return get_account_override_proxy_config(account)
     if not account or not account.get('group_id'):
         return get_empty_proxy_config()
-    group = get_group_by_id(account['group_id'])
+    group = get_group_by_id(account['group_id'], db=db)
     if not group:
         return get_empty_proxy_config()
-    return get_group_inherited_proxy_config(group)
+    return get_group_inherited_proxy_config(group, db=db)
 
 
-def get_group_inherited_proxy_config(group_row: Optional[Dict[str, Any]]) -> Dict[str, str]:
+def get_account_resolved_proxy_config(account: Optional[Dict[str, Any]], db=None) -> Dict[str, str]:
+    """出站网络用代理：继承解析后再展开 {mail}。"""
+    email = account.get('email') if account else None
+    return expand_proxy_config(get_account_proxy_config(account, db=db), email)
+
+
+def get_upload_account_resolved_proxy_config(upload_row: Any, db=None) -> Dict[str, str]:
+    """上传账号自动授权用代理：自身 proxy_url 优先，否则分组继承，再展开 {mail}。"""
+    if not upload_row:
+        return get_empty_proxy_config()
+    row = dict(upload_row) if hasattr(upload_row, 'keys') else dict(upload_row or {})
+    email = row.get('email')
+    own_proxy = str(row.get('proxy_url') or '').strip()
+    if own_proxy:
+        return expand_proxy_config(
+            {
+                'proxy_url': own_proxy,
+                'fallback_proxy_url_1': '',
+                'fallback_proxy_url_2': '',
+            },
+            email,
+        )
+    group_id = row.get('group_id')
+    if group_id:
+        group = get_group_by_id(group_id, db=db)
+        if group:
+            return expand_proxy_config(get_group_inherited_proxy_config(group, db=db), email)
+    return get_empty_proxy_config()
+
+
+def get_group_inherited_proxy_config(group_row: Optional[Dict[str, Any]], db=None) -> Dict[str, str]:
     current_group = group_row
     visited_group_ids = set()
     while current_group:
@@ -1139,7 +1314,7 @@ def get_group_inherited_proxy_config(group_row: Optional[Dict[str, Any]]) -> Dic
         parent_id = current_group.get('parent_id')
         if not parent_id:
             break
-        current_group = get_group_by_id(parent_id)
+        current_group = get_group_by_id(parent_id, db=db)
     return get_empty_proxy_config()
 
 
@@ -1153,8 +1328,9 @@ def get_group_direct_proxy_config(group_row: Optional[Dict[str, Any]]) -> Dict[s
     }
 
 
-def get_account_proxy_failover_urls(account: Optional[Dict[str, Any]]) -> List[str]:
-    proxy_config = get_account_proxy_config(account)
+def get_account_proxy_failover_urls(account: Optional[Dict[str, Any]], db=None) -> List[str]:
+    """出站用回退代理列表（含 {mail} 展开）。"""
+    proxy_config = get_account_resolved_proxy_config(account, db=db)
     return [
         proxy_config.get('fallback_proxy_url_1', '') or '',
         proxy_config.get('fallback_proxy_url_2', '') or '',
@@ -1262,11 +1438,19 @@ def serialize_account_summary(account: Dict[str, Any], last_refresh_log: Optiona
         'status': account.get('status', 'active'),
         'account_type': account.get('account_type', 'outlook'),
         'provider': account.get('provider', 'outlook'),
+        'authorization_type': get_account_authorization_type(account),
+        'graph_token_scope': normalize_graph_token_scope(account.get('graph_token_scope')),
         'forward_enabled': bool(account.get('forward_enabled')),
         'proxy_override_enabled': account_has_proxy_override(account),
         'last_refresh_at': refresh_state['last_refresh_at'],
+        'last_refresh_success_at': account.get('last_refresh_success_at'),
+        'refresh_token_updated_at': account.get('refresh_token_updated_at'),
         'last_refresh_status': refresh_state['last_refresh_status'],
         'last_refresh_error': refresh_state['last_refresh_error'],
+        'last_refresh_token_rotated': (
+            bool(account['last_refresh_token_rotated'])
+            if account.get('last_refresh_token_rotated') is not None else None
+        ),
         'created_at': account.get('created_at', ''),
         'updated_at': account.get('updated_at', ''),
         'tags': account.get('tags', [])
@@ -1284,10 +1468,10 @@ def serialize_account_summary(account: Dict[str, Any], last_refresh_log: Optiona
 ACCOUNT_INSERT_SQL = '''
     INSERT OR IGNORE INTO accounts (
         email, password, client_id, refresh_token, group_id, sort_order, remark,
-        status, account_type, provider, imap_host, imap_port, imap_password, forward_enabled,
+        status, account_type, provider, graph_token_scope, imap_host, imap_port, imap_password, forward_enabled,
         forward_last_checked_at, proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 '''
 
 
@@ -1297,7 +1481,7 @@ def build_account_insert_values(email_addr: str, password: str, client_id: str =
                                 imap_password: str = '', forward_enabled: bool = False,
                                 sort_order: Optional[int] = None, status: str = 'active',
                                 proxy_url: str = '', fallback_proxy_url_1: str = '',
-                                fallback_proxy_url_2: str = '') -> tuple:
+                                fallback_proxy_url_2: str = '', graph_token_scope: str = '') -> tuple:
     encrypted_password = encrypt_data(password) if password else password
     encrypted_refresh_token = encrypt_data(refresh_token) if refresh_token else refresh_token
     encrypted_imap_password = encrypt_data(imap_password) if imap_password else imap_password
@@ -1320,11 +1504,12 @@ def build_account_insert_values(email_addr: str, password: str, client_id: str =
         normalized_status,
         normalized_account_type,
         normalized_provider,
+        normalize_graph_token_scope(graph_token_scope),
         normalized_imap_host,
         normalized_imap_port,
         encrypted_imap_password,
         1 if forward_enabled else 0,
-        datetime.now(timezone.utc).isoformat() if forward_enabled else None,
+        datetime.now(timezone.utc).isoformat(),
         str(proxy_url or '').strip(),
         str(fallback_proxy_url_1 or '').strip(),
         str(fallback_proxy_url_2 or '').strip(),
@@ -1337,7 +1522,7 @@ def add_account(email_addr: str, password: str, client_id: str = '', refresh_tok
                 imap_password: str = '', forward_enabled: bool = False,
                 sort_order: Optional[int] = None, status: str = 'active',
                 proxy_url: str = '', fallback_proxy_url_1: str = '',
-                fallback_proxy_url_2: str = '') -> bool:
+                fallback_proxy_url_2: str = '', graph_token_scope: str = '') -> bool:
     """添加邮箱账号"""
     db = get_db()
     try:
@@ -1346,7 +1531,7 @@ def add_account(email_addr: str, password: str, client_id: str = '', refresh_tok
             email_addr, password, client_id, refresh_token, group_id, remark,
             account_type, provider, imap_host, imap_port, imap_password,
             forward_enabled, sort_order, status,
-            proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
+            proxy_url, fallback_proxy_url_1, fallback_proxy_url_2, graph_token_scope
         ))
         db.commit()
         return db.total_changes > before_changes
@@ -1359,7 +1544,7 @@ def add_accounts_bulk(parsed_accounts: List[Dict[str, Any]], group_id: int = 1,
                       sort_order: Optional[int] = None, remark: str = '',
                       status: str = 'active', tag_ids: Optional[List[int]] = None,
                       proxy_url: str = '', fallback_proxy_url_1: str = '',
-                      fallback_proxy_url_2: str = '') -> Dict[str, int]:
+                      fallback_proxy_url_2: str = '', graph_token_scope: str = '') -> Dict[str, int]:
     """批量添加邮箱账号，单事务写入，重复邮箱自动跳过。"""
     if not parsed_accounts:
         return {'added_count': 0, 'skipped_count': 0}
@@ -1393,7 +1578,8 @@ def add_accounts_bulk(parsed_accounts: List[Dict[str, Any]], group_id: int = 1,
             normalized_status,
             proxy_url,
             fallback_proxy_url_1,
-            fallback_proxy_url_2
+            fallback_proxy_url_2,
+            graph_token_scope
         )
         for parsed in parsed_accounts
     ]
@@ -1426,7 +1612,66 @@ def normalize_upload_email(email: str) -> str:
     return (email or '').strip().lower()
 
 
-def add_upload_account(email: str, password: str, remark: str = '') -> Dict[str, Any]:
+def get_account_tags_by_email_map(emails: List[str], db=None) -> Dict[str, List[Dict]]:
+    normalized_emails: List[str] = []
+    seen = set()
+    for email in emails:
+        normalized = normalize_upload_email(email)
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        normalized_emails.append(normalized)
+
+    if not normalized_emails:
+        return {}
+
+    database = db or get_db()
+    tags_by_email: Dict[str, List[Dict]] = {email: [] for email in normalized_emails}
+    for start in range(0, len(normalized_emails), 200):
+        chunk = normalized_emails[start:start + 200]
+        placeholders = ','.join('?' * len(chunk))
+        rows = database.execute(f'''
+            SELECT LOWER(a.email) AS account_email, t.*
+            FROM accounts a
+            JOIN account_tags at ON a.id = at.account_id
+            JOIN tags t ON at.tag_id = t.id
+            WHERE LOWER(a.email) IN ({placeholders})
+            ORDER BY LOWER(a.email), t.created_at DESC
+        ''', tuple(chunk)).fetchall()
+
+        for row in rows:
+            tag = dict(row)
+            account_email = normalize_upload_email(tag.pop('account_email', ''))
+            tags_by_email.setdefault(account_email, []).append(tag)
+    return tags_by_email
+
+
+def encode_upload_tag_ids(tag_ids: Any = None) -> str:
+    """将标签 ID 列表编码为 upload 表存储字符串。"""
+    return ','.join(str(tag_id) for tag_id in normalize_tag_ids_input(tag_ids))
+
+
+def decode_upload_tag_ids(raw: Any = None) -> List[int]:
+    """解析 upload 表中的标签 ID 字符串。"""
+    return normalize_tag_ids_input(raw)
+
+
+def resolve_upload_group_id(group_id: Any = None) -> int:
+    """解析上传账号目标分组；无效时回退默认分组。"""
+    try:
+        resolved = int(group_id)
+    except (TypeError, ValueError):
+        resolved = DEFAULT_GROUP_ID
+    if resolved <= 0:
+        return DEFAULT_GROUP_ID
+    db = get_db()
+    exists = db.execute('SELECT id FROM groups WHERE id = ?', (resolved,)).fetchone()
+    return int(exists['id']) if exists else DEFAULT_GROUP_ID
+
+
+def add_upload_account(email: str, password: str, remark: str = '',
+                       group_id: Any = None, proxy_url: str = '',
+                       tag_ids: Any = None) -> Dict[str, Any]:
     """插入一条外部上传的 Outlook 账号到 outlook_upload_accounts。
 
     密码加密存储。不在本函数内 commit，由调用方统一提交。
@@ -1437,17 +1682,124 @@ def add_upload_account(email: str, password: str, remark: str = '') -> Dict[str,
     if '@' not in normalized_email or not raw_password:
         return {'email': normalized_email or (email or ''), 'status': 'invalid'}
 
+    resolved_group_id = resolve_upload_group_id(group_id)
+    encoded_tag_ids = encode_upload_tag_ids(tag_ids)
+    normalized_proxy = str(proxy_url or '').strip()
+
     db = get_db()
     cursor = db.execute(
         '''
-        INSERT OR IGNORE INTO outlook_upload_accounts (email, password, remark, source)
-        VALUES (?, ?, ?, 'external_api')
+        INSERT OR IGNORE INTO outlook_upload_accounts
+            (email, password, remark, source, group_id, proxy_url, tag_ids)
+        VALUES (?, ?, ?, 'external_api', ?, ?, ?)
         ''',
-        (normalized_email, encrypt_data(raw_password), remark or ''),
+        (
+            normalized_email,
+            encrypt_data(raw_password),
+            remark or '',
+            resolved_group_id,
+            normalized_proxy,
+            encoded_tag_ids,
+        ),
     )
     if cursor.rowcount == 1:
-        return {'email': normalized_email, 'status': 'added', 'id': cursor.lastrowid}
+        return {
+            'email': normalized_email,
+            'status': 'added',
+            'id': cursor.lastrowid,
+            'group_id': resolved_group_id,
+            'proxy_url': normalized_proxy,
+            'tag_ids': decode_upload_tag_ids(encoded_tag_ids),
+        }
     return {'email': normalized_email, 'status': 'duplicate'}
+
+
+def upsert_upload_account_for_auto_auth(email: str, password: str,
+                                        remark: str = '',
+                                        group_id: Any = None,
+                                        proxy_url: str = '',
+                                        tag_ids: Any = None) -> Dict[str, Any]:
+    """显式重新入队 helper：供内部"加入自动授权"路径调用。
+
+    - 邮箱不存在时新增记录（source = 'auto_auth'）。
+    - 邮箱已存在时覆盖加密密码、备注、来源、目标分组/代理/标签，并重置 is_authorized = 0、status = 'active'。
+    - 不改变 ``add_upload_account()`` 的默认 duplicate 行为。
+    - 不在本函数内 commit，由调用方统一提交。
+    - 返回 ``{'email', 'status': 'added'|'updated', 'id'}``。
+    """
+    normalized_email = normalize_upload_email(email)
+    raw_password = password if password is not None else ''
+    if '@' not in normalized_email or not raw_password:
+        return {'email': normalized_email or (email or ''), 'status': 'invalid'}
+
+    resolved_group_id = resolve_upload_group_id(group_id)
+    encoded_tag_ids = encode_upload_tag_ids(tag_ids)
+    normalized_proxy = str(proxy_url or '').strip()
+
+    db = get_db()
+    encrypted_password = encrypt_data(raw_password)
+    existing = db.execute(
+        'SELECT id FROM outlook_upload_accounts WHERE email = ? LIMIT 1',
+        (normalized_email,),
+    ).fetchone()
+
+    if existing:
+        upload_id = int(existing['id'])
+        db.execute(
+            '''
+            UPDATE outlook_upload_accounts
+            SET password = ?,
+                remark = ?,
+                source = 'auto_auth',
+                is_authorized = 0,
+                status = 'active',
+                group_id = ?,
+                proxy_url = ?,
+                tag_ids = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (
+                encrypted_password,
+                remark or '',
+                resolved_group_id,
+                normalized_proxy,
+                encoded_tag_ids,
+                upload_id,
+            ),
+        )
+        return {
+            'email': normalized_email,
+            'status': 'updated',
+            'id': upload_id,
+            'group_id': resolved_group_id,
+            'proxy_url': normalized_proxy,
+            'tag_ids': decode_upload_tag_ids(encoded_tag_ids),
+        }
+
+    cursor = db.execute(
+        '''
+        INSERT INTO outlook_upload_accounts
+            (email, password, remark, source, is_authorized, status, group_id, proxy_url, tag_ids)
+        VALUES (?, ?, ?, 'auto_auth', 0, 'active', ?, ?, ?)
+        ''',
+        (
+            normalized_email,
+            encrypted_password,
+            remark or '',
+            resolved_group_id,
+            normalized_proxy,
+            encoded_tag_ids,
+        ),
+    )
+    return {
+        'email': normalized_email,
+        'status': 'added',
+        'id': int(cursor.lastrowid),
+        'group_id': resolved_group_id,
+        'proxy_url': normalized_proxy,
+        'tag_ids': decode_upload_tag_ids(encoded_tag_ids),
+    }
 
 
 def get_upload_account_plain_password(row: Any, *, tolerate_decrypt_error: bool = False) -> str:
@@ -1460,24 +1812,50 @@ def get_upload_account_plain_password(row: Any, *, tolerate_decrypt_error: bool 
         raise
 
 
-def serialize_upload_account_row(row: Any) -> Dict[str, Any]:
-    """将 outlook_upload_accounts 行转为前端展示用字典，不返回明文密码。"""
+def get_upload_account_proxy_display(proxy_url: Any) -> str:
+    """返回不含认证信息、路径和查询参数的账号代理地址。"""
+    normalized_proxy = str(proxy_url or '').strip()
+    if not normalized_proxy:
+        return ''
+    parsed_proxy = urlparse(normalized_proxy)
+    if not parsed_proxy.scheme or not parsed_proxy.hostname:
+        return '已配置代理'
+    host = parsed_proxy.hostname
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    try:
+        port = parsed_proxy.port
+    except ValueError:
+        return '已配置代理'
+    if port is not None:
+        host = f'{host}:{port}'
+    return f'{parsed_proxy.scheme}://{host}'
+
+
+def serialize_upload_account_row(row: Any, tags: Optional[List[Dict]] = None) -> Dict[str, Any]:
+    """将 outlook_upload_accounts 行转为前端展示用字典。"""
     data = dict(row)
     plain_password = get_upload_account_plain_password(
         data.get('password') or '',
         tolerate_decrypt_error=True,
     )
+    tag_ids = decode_upload_tag_ids(data.get('tag_ids'))
     return {
         'id': data.get('id'),
         'email': data.get('email') or '',
+        'password': plain_password,
         'has_password': bool(plain_password),
         'password_length': len(plain_password),
         'is_authorized': bool(data.get('is_authorized')),
         'status': data.get('status') or '',
         'remark': data.get('remark') or '',
         'source': data.get('source') or '',
+        'group_id': int(data.get('group_id') or DEFAULT_GROUP_ID),
+        'proxy_url': get_upload_account_proxy_display(data.get('proxy_url')),
+        'tag_ids': tag_ids,
         'created_at': data.get('created_at'),
         'updated_at': data.get('updated_at'),
+        'tags': tags or [],
     }
 
 
@@ -1495,23 +1873,137 @@ def delete_upload_account(account_id: int) -> bool:
     return cursor.rowcount > 0
 
 
-def query_upload_accounts_page(page: int = 1, page_size: int = 20,
-                               keyword: str = '') -> Dict[str, Any]:
+def delete_upload_accounts_bulk(account_ids: List[int]) -> Dict[str, Any]:
+    """批量删除上传账号。返回 deleted/not_found 计数与结果列表。"""
+    normalized_ids = normalize_account_ids(account_ids)
+    deleted = 0
+    not_found = 0
+    results: List[Dict[str, Any]] = []
+    for account_id in normalized_ids:
+        ok = delete_upload_account(account_id)
+        if ok:
+            deleted += 1
+            results.append({'id': account_id, 'status': 'deleted'})
+        else:
+            not_found += 1
+            results.append({'id': account_id, 'status': 'not_found'})
+    return {
+        'total': len(normalized_ids),
+        'deleted': deleted,
+        'not_found': not_found,
+        'results': results,
+    }
+
+
+def update_upload_account(account_id: int, *, email: Optional[str] = None,
+                          password: Optional[str] = None,
+                          remark: Optional[str] = None) -> Dict[str, Any]:
+    """更新指定 ID 的外部上传账号。
+
+    - email: 传入非空字符串才会修改；会规范化并校验包含 '@'。
+    - password: 仅当为非空字符串时才会更新密码（加密存储）；None 或空字符串视为保持原密码。
+    - remark: 仅当不为 None 时才会更新备注（允许空字符串清空）。
+    修改 email/password 时同步刷新 updated_at。不在本函数内 commit。
+
+    返回 {'status': 'updated'|'not_found'|'duplicate'|'invalid', 'id', 'email'?}
+    """
+    db = get_db()
+    row = db.execute(
+        'SELECT id, email FROM outlook_upload_accounts WHERE id = ?',
+        (account_id,),
+    ).fetchone()
+    if not row:
+        return {'status': 'not_found', 'id': account_id}
+
+    updates: List[str] = []
+    params: List[Any] = []
+    new_email: Optional[str] = None
+    reset_authorized = False
+
+    if email is not None and email.strip() != '':
+        new_email = normalize_upload_email(email)
+        if '@' not in new_email:
+            return {'status': 'invalid', 'id': account_id, 'email': new_email}
+        if new_email != row['email']:
+            dup = db.execute(
+                'SELECT id FROM outlook_upload_accounts WHERE email = ? AND id != ?',
+                (new_email, account_id),
+            ).fetchone()
+            if dup:
+                return {'status': 'duplicate', 'id': account_id, 'email': new_email}
+            updates.append('email = ?')
+            params.append(new_email)
+            reset_authorized = True
+
+    if password is not None and password != '':
+        updates.append('password = ?')
+        params.append(encrypt_data(password))
+        reset_authorized = True
+
+    if remark is not None:
+        updates.append('remark = ?')
+        params.append(remark)
+
+    if not updates:
+        return {'status': 'updated', 'id': account_id, 'email': row['email']}
+
+    if reset_authorized:
+        updates.append('is_authorized = 0')
+
+    updates.append("updated_at = CURRENT_TIMESTAMP")
+    params.append(account_id)
+    db.execute(
+        f"UPDATE outlook_upload_accounts SET {', '.join(updates)} WHERE id = ?",
+        tuple(params),
+    )
+    return {'status': 'updated', 'id': account_id, 'email': new_email or row['email']}
+
+
+UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE = 20
+UPLOAD_ACCOUNTS_MAX_PAGE_SIZE = 1000
+
+
+def query_upload_accounts_page(page: int = 1,
+                               page_size: int = UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE,
+                               keyword: str = '', auth_status: str = 'all') -> Dict[str, Any]:
     """分页查询外部上传的 Outlook 账号。
 
     返回 {'items', 'total', 'page', 'page_size', 'total_pages'}。
-    keyword 命中 email/remark（模糊匹配）。
+    keyword 命中 email/remark（模糊匹配）；auth_status 支持
+    all/authorized/unauthorized。
     """
-    safe_page = max(1, int(page or 1))
-    safe_page_size = min(max(1, int(page_size or 20)), 200)
-    normalized_keyword = (keyword or '').strip()
+    try:
+        safe_page = int(1 if page in (None, '') else page)
+    except (TypeError, ValueError):
+        safe_page = 1
+    safe_page = max(1, safe_page)
 
-    where_sql = ''
+    try:
+        safe_page_size = int(
+            UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE
+            if page_size in (None, '') else page_size
+        )
+    except (TypeError, ValueError):
+        safe_page_size = UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE
+    safe_page_size = min(max(1, safe_page_size), UPLOAD_ACCOUNTS_MAX_PAGE_SIZE)
+
+    normalized_keyword = (keyword or '').strip()
+    normalized_auth_status = str(auth_status or 'all').strip().lower()
+    if normalized_auth_status not in {'authorized', 'unauthorized'}:
+        normalized_auth_status = 'all'
+
+    clauses: List[str] = []
     params: List[Any] = []
     if normalized_keyword:
-        where_sql = 'WHERE email LIKE ? OR remark LIKE ?'
+        clauses.append('(email LIKE ? OR remark LIKE ?)')
         like = f'%{normalized_keyword}%'
         params.extend([like, like])
+    if normalized_auth_status == 'authorized':
+        clauses.append('is_authorized = 1')
+    elif normalized_auth_status == 'unauthorized':
+        clauses.append('COALESCE(is_authorized, 0) = 0')
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
 
     db = get_db()
     total = db.execute(
@@ -1528,7 +2020,7 @@ def query_upload_accounts_page(page: int = 1, page_size: int = 20,
     rows = db.execute(
         f'''
         SELECT id, email, password, is_authorized, status, remark, source,
-               created_at, updated_at
+               group_id, proxy_url, tag_ids, created_at, updated_at
         FROM outlook_upload_accounts
         {where_sql}
         ORDER BY id DESC
@@ -1537,8 +2029,16 @@ def query_upload_accounts_page(page: int = 1, page_size: int = 20,
         tuple(params) + (safe_page_size, offset),
     ).fetchall()
 
+    tags_by_email = get_account_tags_by_email_map([row['email'] for row in rows], db)
+
     return {
-        'items': [serialize_upload_account_row(row) for row in rows],
+        'items': [
+            serialize_upload_account_row(
+                row,
+                tags_by_email.get(normalize_upload_email(row['email']), []),
+            )
+            for row in rows
+        ],
         'total': total,
         'page': safe_page,
         'page_size': safe_page_size,
@@ -1547,7 +2047,7 @@ def query_upload_accounts_page(page: int = 1, page_size: int = 20,
 
 
 def add_upload_accounts_bulk(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """单事务批量插入外部上传账号。items: [{'email','password','remark'?}, ...]"""
+    """单事务批量插入外部上传账号。items: [{'email','password','remark'?, ...}, ...]"""
     results: List[Dict[str, Any]] = []
     added = duplicate = invalid = 0
     db = get_db()
@@ -1556,6 +2056,9 @@ def add_upload_accounts_bulk(items: List[Dict[str, Any]]) -> Dict[str, Any]:
             item.get('email', ''),
             item.get('password', ''),
             item.get('remark', ''),
+            group_id=item.get('group_id'),
+            proxy_url=item.get('proxy_url', ''),
+            tag_ids=item.get('tag_ids'),
         )
         if outcome['status'] == 'added':
             added += 1
@@ -1574,12 +2077,36 @@ def add_upload_accounts_bulk(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def apply_account_tag_ids(account_id: int, tag_ids: Any = None, db=None) -> int:
+    """给正式账号附加标签（忽略不存在的标签 ID）。返回成功写入条数。"""
+    database = db or get_db()
+    normalized_tag_ids = normalize_tag_ids_input(tag_ids)
+    if not normalized_tag_ids:
+        return 0
+    placeholders = ','.join('?' * len(normalized_tag_ids))
+    existing_rows = database.execute(
+        f'SELECT id FROM tags WHERE id IN ({placeholders})',
+        normalized_tag_ids,
+    ).fetchall()
+    valid_ids = [int(row['id']) for row in existing_rows]
+    written = 0
+    for tag_id in valid_ids:
+        cursor = database.execute(
+            'INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)',
+            (account_id, tag_id),
+        )
+        written += int(cursor.rowcount or 0)
+    return written
+
+
 def update_account(account_id: int, email_addr: str, password: str, client_id: str,
                    refresh_token: str, group_id: int, sort_order: Optional[int], remark: str, status: str,
                    account_type: str = 'outlook', provider: str = 'outlook',
                    imap_host: str = '', imap_port: int = 993, imap_password: str = '',
                    forward_enabled: bool = False, proxy_url: str = '',
-                   fallback_proxy_url_1: str = '', fallback_proxy_url_2: str = '') -> bool:
+                   fallback_proxy_url_1: str = '', fallback_proxy_url_2: str = '',
+                   authorization_type: Optional[str] = None,
+                   graph_token_scope: Optional[str] = None) -> bool:
     """更新邮箱账号"""
     db = get_db()
     try:
@@ -1591,11 +2118,21 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
         normalized_proxy_url = str(proxy_url or '').strip()
         normalized_fallback_proxy_url_1 = str(fallback_proxy_url_1 or '').strip()
         normalized_fallback_proxy_url_2 = str(fallback_proxy_url_2 or '').strip()
+        normalized_graph_token_scope = (
+            None if graph_token_scope is None else normalize_graph_token_scope(graph_token_scope)
+        )
 
         current_account = db.execute(
-            'SELECT forward_enabled, forward_last_checked_at FROM accounts WHERE id = ?',
+            'SELECT forward_enabled, forward_last_checked_at, account_type, authorization_type FROM accounts WHERE id = ?',
             (account_id,)
         ).fetchone()
+        effective_authorization_type = (
+            get_account_authorization_type(current_account)
+            if authorization_type is None and current_account
+            else normalize_outlook_authorization_type(authorization_type, strict=True)
+        )
+        if str(account_type or '').strip().lower() == 'imap':
+            effective_authorization_type = ''
         should_init_forward_cursor = bool(
             forward_enabled and current_account and not current_account['forward_enabled']
         )
@@ -1605,6 +2142,8 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 UPDATE accounts
                 SET email = ?, password = ?, client_id = ?, refresh_token = ?,
                     group_id = ?, sort_order = ?, remark = ?, status = ?, account_type = ?, provider = ?,
+                    authorization_type = ?,
+                    graph_token_scope = COALESCE(?, graph_token_scope),
                     imap_host = ?, imap_port = ?, imap_password = ?, forward_enabled = ?,
                     forward_last_checked_at = ?, proxy_url = ?, fallback_proxy_url_1 = ?,
                     fallback_proxy_url_2 = ?, updated_at = CURRENT_TIMESTAMP
@@ -1612,7 +2151,8 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
             ''', (
                 email_addr, encrypted_password, client_id, encrypted_refresh_token, group_id, normalized_sort_order,
                 remark, status,
-                account_type, provider, imap_host, imap_port, encrypted_imap_password, 1,
+                account_type, provider, effective_authorization_type, normalized_graph_token_scope,
+                imap_host, imap_port, encrypted_imap_password, 1,
                 datetime.now(timezone.utc).isoformat(), normalized_proxy_url,
                 normalized_fallback_proxy_url_1, normalized_fallback_proxy_url_2, account_id
             ))
@@ -1621,6 +2161,8 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 UPDATE accounts
                 SET email = ?, password = ?, client_id = ?, refresh_token = ?,
                     group_id = ?, sort_order = ?, remark = ?, status = ?, account_type = ?, provider = ?,
+                    authorization_type = ?,
+                    graph_token_scope = COALESCE(?, graph_token_scope),
                     imap_host = ?, imap_port = ?, imap_password = ?, forward_enabled = ?,
                     proxy_url = ?, fallback_proxy_url_1 = ?, fallback_proxy_url_2 = ?,
                     updated_at = CURRENT_TIMESTAMP
@@ -1628,10 +2170,13 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
             ''', (
                 email_addr, encrypted_password, client_id, encrypted_refresh_token, group_id, normalized_sort_order,
                 remark, status,
-                account_type, provider, imap_host, imap_port, encrypted_imap_password, 1 if forward_enabled else 0,
+                account_type, provider, effective_authorization_type, normalized_graph_token_scope,
+                imap_host, imap_port, encrypted_imap_password, 1 if forward_enabled else 0,
                 normalized_proxy_url, normalized_fallback_proxy_url_1, normalized_fallback_proxy_url_2, account_id
             ))
         db.commit()
+        if normalized_graph_token_scope is not None:
+            register_graph_token_scope_preference(client_id, refresh_token, normalized_graph_token_scope)
         return True
     except Exception:
         return False
@@ -1639,6 +2184,7 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
 
 PROJECT_ACCOUNT_STATUSES = {'toClaim', 'claiming', 'done', 'failed', 'removed', 'deleted'}
 PROJECT_RESTORABLE_STATUSES = {'toClaim', 'done', 'failed', 'removed'}
+PROJECT_STATUSES = {'active', 'archived'}
 
 
 def project_now_iso() -> str:
@@ -1808,6 +2354,77 @@ def load_projects() -> List[Dict[str, Any]]:
         '''
     ).fetchall()
     return [serialize_project_row(row, db=db) for row in rows]
+
+
+def set_project_status(project_key: str, status: str) -> Optional[Dict[str, Any]]:
+    """停用（archived）或恢复（active）项目；项目不存在返回 None。"""
+    normalized_key = normalize_project_key(project_key)
+    if not normalized_key:
+        raise ValueError('project_key 不能为空')
+    normalized_status = str(status or '').strip().lower()
+    if normalized_status not in PROJECT_STATUSES:
+        raise ValueError('status 仅支持 active / archived')
+
+    db = get_db()
+    now_str = project_now_iso()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute(
+            'SELECT id FROM projects WHERE project_key = ? LIMIT 1',
+            (normalized_key,)
+        ).fetchone()
+        if not row:
+            db.rollback()
+            return None
+        db.execute(
+            'UPDATE projects SET status = ?, updated_at = ? WHERE id = ?',
+            (normalized_status, now_str, row['id'])
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return get_project_by_key(normalized_key)
+
+
+def delete_project(project_key: str) -> Optional[Dict[str, Any]]:
+    """删除项目及其邮箱池关联；正在领取中的邮箱会阻止删除。返回删除前的项目摘要。"""
+    normalized_key = normalize_project_key(project_key)
+    if not normalized_key:
+        raise ValueError('project_key 不能为空')
+
+    db = get_db()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute(
+            'SELECT id FROM projects WHERE project_key = ? LIMIT 1',
+            (normalized_key,)
+        ).fetchone()
+        if not row:
+            db.rollback()
+            return None
+        project_id = int(row['id'])
+
+        claiming_count = int(
+            db.execute(
+                "SELECT COUNT(*) AS count FROM project_accounts WHERE project_id = ? AND status = 'claiming'",
+                (project_id,)
+            ).fetchone()['count']
+        )
+        if claiming_count:
+            db.rollback()
+            raise ValueError(f'有 {claiming_count} 个邮箱正在领取中，请先完成或释放后再删除项目')
+
+        summary = get_project_by_key(normalized_key, db=db)
+        db.execute('DELETE FROM project_account_events WHERE project_id = ?', (project_id,))
+        db.execute('DELETE FROM project_accounts WHERE project_id = ?', (project_id,))
+        db.execute('DELETE FROM project_group_scopes WHERE project_id = ?', (project_id,))
+        db.execute('DELETE FROM projects WHERE id = ?', (project_id,))
+        db.commit()
+        return summary
+    except Exception:
+        db.rollback()
+        raise
 
 
 def get_project_scope_accounts(project_id: int, db=None) -> List[sqlite3.Row]:
@@ -2092,7 +2709,6 @@ def start_project(
                     description = ?,
                     scope_mode = ?,
                     use_alias_email = ?,
-                    status = 'active',
                     last_scope_synced_at = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -2201,9 +2817,12 @@ def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_
             'SELECT * FROM projects WHERE project_key = ? LIMIT 1',
             (normalized_key,)
         ).fetchone()
-        if not project or project['status'] != 'active':
+        if not project:
             db.rollback()
-            return None
+            raise ValueError('项目不存在')
+        if project['status'] != 'active':
+            db.rollback()
+            raise ValueError('项目已停用（archived），无法领取项目邮箱')
 
         row = db.execute(
             '''
@@ -2227,6 +2846,14 @@ def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_
             WHERE pa.project_id = ?
               AND pa.status = 'toClaim'
               AND a.status = 'active'
+              AND (NOT EXISTS (SELECT 1 FROM icloud_hme_aliases h WHERE h.address=pa.normalized_email)
+                   OR LOWER(a.email)=pa.normalized_email
+                   OR EXISTS (SELECT 1 FROM account_aliases aa WHERE aa.account_id=pa.account_id
+                        AND LOWER(aa.alias_email)=pa.normalized_email AND aa.icloud_alias_id IS NULL)
+                   OR EXISTS (SELECT 1 FROM icloud_hme_aliases h JOIN account_aliases aa ON aa.icloud_alias_id=h.id
+                        JOIN icloud_accounts ia ON ia.id=h.account_id WHERE h.address=pa.normalized_email
+                          AND aa.account_id=pa.account_id AND h.state='active' AND h.conflict=''
+                          AND ia.enabled=1 AND ia.binding_lost=0))
               AND NOT EXISTS (
                     SELECT 1 FROM project_accounts pa2
                     WHERE pa2.account_id = pa.account_id
@@ -2810,6 +3437,49 @@ def delete_accounts_by_ids(account_ids: List[int]) -> Dict[str, Any]:
         return {'success': False, 'error': str(e)}
 
 
+def update_accounts_status_by_ids(account_ids: List[int], status: str) -> Dict[str, Any]:
+    """批量启用或停用账号，保留凭据和项目状态。"""
+    if status not in ('active', 'inactive'):
+        return {'success': False, 'error': '账号状态仅支持 active 或 inactive'}
+    if not isinstance(account_ids, list):
+        return {'success': False, 'error': 'account_ids 必须为账号 ID 列表'}
+    normalized_ids = normalize_account_ids(account_ids)
+    if not normalized_ids:
+        return {'success': False, 'error': '请选择要修改的账号'}
+
+    db = get_db()
+    placeholders = ','.join('?' * len(normalized_ids))
+    rows = db.execute(
+        f'SELECT id, email, status FROM accounts WHERE id IN ({placeholders}) ORDER BY id',
+        normalized_ids,
+    ).fetchall()
+    if not rows:
+        return {'success': False, 'error': '未找到可修改的账号'}
+
+    existing_ids = {row['id'] for row in rows}
+    updated_rows = [row for row in rows if row['status'] != status]
+    updated_ids = [row['id'] for row in updated_rows]
+    try:
+        if updated_ids:
+            update_placeholders = ','.join('?' * len(updated_ids))
+            db.execute(
+                f'''UPDATE accounts SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id IN ({update_placeholders})''',
+                [status] + updated_ids,
+            )
+            db.commit()
+        return {
+            'success': True,
+            'updated_count': len(updated_ids),
+            'updated_accounts': [{'id': row['id'], 'email': row['email']} for row in updated_rows],
+            'unchanged_count': len(rows) - len(updated_rows),
+            'missing_ids': [account_id for account_id in normalized_ids if account_id not in existing_ids],
+        }
+    except Exception as e:
+        db.rollback()
+        return {'success': False, 'error': str(e)}
+
+
 def update_accounts_forwarding_by_ids(account_ids: List[int], forward_enabled: bool) -> Dict[str, Any]:
     """批量更新账号转发开关。"""
     db = get_db()
@@ -2966,6 +3636,7 @@ def set_account_forward_cursor(account_id: int, cursor_value: Optional[str]) -> 
             ''',
             (cursor_value, account_id)
         )
+        db.execute('INSERT INTO forwarding_replay_requests(account_id,requested_at) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET requested_at=excluded.requested_at', (account_id, time.time()))
         db.commit()
         return True
     except Exception:

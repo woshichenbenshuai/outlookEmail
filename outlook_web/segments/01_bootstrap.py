@@ -9,6 +9,7 @@ Outlook 邮件 Web 应用
 
 import email
 import imaplib
+import logging
 import sqlite3
 import os
 import hashlib
@@ -28,14 +29,16 @@ import subprocess
 import tempfile
 import zipfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.header import decode_header
 from pathlib import Path, PurePosixPath
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
 from urllib.parse import quote, urlparse, unquote
 from zoneinfo import ZoneInfo
-from flask import Flask, render_template, request, jsonify, g, session, redirect, url_for, Response, make_response
+from flask import Flask, render_template, request, jsonify, g, session, redirect, url_for, Response, make_response, has_app_context
+from flask.sessions import SecureCookieSessionInterface
 from functools import wraps
 import requests
 from cryptography.fernet import Fernet
@@ -43,6 +46,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from outlook_web.runtime import default_database_path, resource_path, resolve_secret_key, runtime_root
 from outlook_web.mail_datetime import parse_mail_datetime
+import outlook_web.forwarding_store as forwarding_store
 
 # 尝试导入 Flask-WTF CSRF 保护
 try:
@@ -70,12 +74,46 @@ if not secret_key:
         "Generate one with: python -c 'import secrets; print(secrets.token_hex(32))'"
     )
 app.secret_key = secret_key
-# 设置 session 过期时间（默认 7 天）
-app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 24 * 7  # 7 天
+# 设置有限期限 Session Cookie 的传输层上限；实际登录有效期由每个 Session 控制，永久会话使用独立的最长 Cookie 期限。
+app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 24 * 180  # 180 天
 
 # Session Cookie 配置（适用于 HTTPS 代理环境）
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
+
+def resolve_log_level(raw: Optional[str] = None) -> int:
+    """解析 LOG_LEVEL 环境变量，非法值回退 INFO。"""
+    name = (raw if raw is not None else os.getenv('LOG_LEVEL', 'INFO') or 'INFO').strip().upper()
+    level = getattr(logging, name, None)
+    if not isinstance(level, int):
+        return logging.INFO
+    return level
+
+
+def configure_app_logging(target_app=None, level: Optional[int] = None) -> int:
+    """按 LOG_LEVEL 配置应用与相关 logger 的全局日志级别。"""
+    flask_app = target_app or app
+    resolved_level = resolve_log_level() if level is None else level
+    root_logger = logging.getLogger()
+    root_logger.setLevel(resolved_level)
+    if not root_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setLevel(resolved_level)
+        handler.setFormatter(logging.Formatter(
+            '%(asctime)s %(levelname)s [%(name)s] %(message)s'
+        ))
+        root_logger.addHandler(handler)
+    else:
+        for handler in root_logger.handlers:
+            handler.setLevel(resolved_level)
+
+    flask_app.logger.setLevel(resolved_level)
+    logging.getLogger('werkzeug').setLevel(resolved_level)
+    return resolved_level
+
+
+LOG_LEVEL = configure_app_logging(app)
 
 # 信任代理头（适用于反向代理环境）
 # 这确保 Flask 正确识别 HTTPS 请求
@@ -98,6 +136,7 @@ token_refresh_run_lock = threading.Lock()
 webdav_backup_run_lock = threading.Lock()
 forwarding_run_lock = threading.Lock()
 proxy_socket_lock = threading.RLock()
+email_share_stable_ids_context = ContextVar('email_share_stable_ids_context', default=False)
 
 
 # 初始化 CSRF 保护（如果可用）
@@ -138,11 +177,22 @@ IMAP_SERVER_NEW = "outlook.live.com"
 IMAP_PORT = 993
 HTTP_REQUEST_TIMEOUT = int(os.getenv("HTTP_REQUEST_TIMEOUT", "30"))
 IMAP_TIMEOUT = int(os.getenv("IMAP_TIMEOUT", "45"))
+MAIL_FETCH_TIMEOUT_SETTING_KEY = 'mail_fetch_timeout_seconds'
+MAIL_FETCH_TIMEOUT_DEFAULT_SECONDS = 120
+MAIL_FETCH_TIMEOUT_MIN_SECONDS = 30
+MAIL_FETCH_TIMEOUT_MAX_SECONDS = 300
 DEFAULT_APP_TIMEZONE = (os.getenv("APP_TIMEZONE", "Asia/Shanghai") or "Asia/Shanghai").strip()
 FALLBACK_APP_TIMEZONE = "UTC"
-MAIL_FETCH_OVERALL_TIMEOUT = int(
-    os.getenv("MAIL_FETCH_OVERALL_TIMEOUT", str(max(HTTP_REQUEST_TIMEOUT, IMAP_TIMEOUT) + 5))
-)
+try:
+    MAIL_FETCH_OVERALL_TIMEOUT = max(
+        MAIL_FETCH_TIMEOUT_MIN_SECONDS,
+        min(
+            MAIL_FETCH_TIMEOUT_MAX_SECONDS,
+            int(os.getenv("MAIL_FETCH_OVERALL_TIMEOUT", str(MAIL_FETCH_TIMEOUT_DEFAULT_SECONDS))),
+        )
+    )
+except (TypeError, ValueError):
+    MAIL_FETCH_OVERALL_TIMEOUT = MAIL_FETCH_TIMEOUT_DEFAULT_SECONDS
 
 try:
     with resource_path('VERSION').open('r', encoding='utf-8') as version_file:
@@ -533,6 +583,9 @@ IMAP_IDENTITY_FIELDS = {
 }
 
 MAIL_PROVIDERS = {
+    "icloud": {
+        "label": "iCloud", "imap_host": "imap.mail.me.com", "imap_port": 993, "account_type": "imap",
+    },
     "outlook": {
         "label": "Outlook",
         "imap_host": IMAP_SERVER_NEW,
@@ -590,6 +643,7 @@ MAIL_PROVIDERS = {
 }
 
 DOMAIN_PROVIDER_MAP = {
+    "icloud.com": "icloud", "me.com": "icloud", "mac.com": "icloud",
     "outlook.com": "outlook",
     "hotmail.com": "outlook",
     "live.com": "outlook",
@@ -655,9 +709,11 @@ IMAP_FOLDER_MATCH_ALIASES = {
 FORWARD_CHANNEL_EMAIL = "email"
 FORWARD_CHANNEL_TELEGRAM = "telegram"
 FORWARD_CHANNEL_WECOM = "wecom"
+FORWARD_CHANNEL_FEISHU = "feishu"
 FORWARD_CHANNEL_SMTP_SETTING = "smtp"
 FORWARD_CHANNEL_TG_SETTING = "telegram"
 FORWARD_CHANNEL_WECOM_SETTING = "wecom"
+FORWARD_CHANNEL_FEISHU_SETTING = "feishu"
 SMTP_FORWARD_PROVIDERS = ('outlook', 'qq', '163', '126', 'yahoo', 'aliyun', 'custom')
 
 # 数据库文件
@@ -678,6 +734,7 @@ SKIN_BLOCKED_EXTRA_EXTENSIONS = {
     '.js', '.mjs', '.cjs', '.sh', '.bash', '.zsh', '.py',
     '.html', '.htm', '.exe', '.bat', '.cmd', '.ps1',
 }
+DOMPURIFY_JS_FILE = 'vendor/dompurify/purify.min.js'
 INDEX_CSS_FILES = (
     'css/index/01-base.css',
     'css/index/02-navbar.css',
@@ -687,6 +744,10 @@ INDEX_CSS_FILES = (
     'css/index/06-modals-toast.css',
     'css/index/07-meta.css',
     'css/index/08-responsive.css',
+    'css/index/09-icloud.css',
+    'css/index/forwarding/tokens.css',
+    'css/index/forwarding/base.css',
+    'css/index/10-forwarding.css',
 )
 INDEX_JS_FILES = (
     'js/index/01-core.js',
@@ -701,6 +762,9 @@ INDEX_JS_FILES = (
     'js/index/10-batch-actions.js',
     'js/index/11-email-shares.js',
     'js/index/12-outlook-upload-accounts.js',
+    'js/index/13-projects.js',
+    'js/index/14-icloud.js',
+    'js/index/15-forwarding.js',
 )
 
 # GPTMail API 配置
@@ -731,12 +795,36 @@ export_verify_tokens = {}
 # OAuth 配置
 OAUTH_CLIENT_ID = os.getenv("OAUTH_CLIENT_ID", "").strip()
 OAUTH_REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", "").strip()
+# Graph 委托权限（读信 / 邮件管理和发信 / 基本用户信息）
+OAUTH_GRAPH_SCOPES = [
+    "https://graph.microsoft.com/Mail.Read",
+    "https://graph.microsoft.com/Mail.ReadWrite",
+    "https://graph.microsoft.com/Mail.Send",
+    "https://graph.microsoft.com/User.Read",
+]
+# 手动 OAuth 助手默认走 GraphAPI（单资源，避免与 IMAP 混用触发 AADSTS70011）
 OAUTH_SCOPES = [
     "offline_access",
     "https://graph.microsoft.com/Mail.Read",
     "https://graph.microsoft.com/Mail.ReadWrite",
-    "https://graph.microsoft.com/User.Read"
+    "https://graph.microsoft.com/Mail.Send",
+    "https://graph.microsoft.com/User.Read",
 ]
+
+OUTLOOK_AUTHORIZATION_TYPES = frozenset({'graph', 'imap'})
+_OUTLOOK_AUTHORIZATION_UNSET_ALIASES = frozenset({'unset', 'unknown', 'none', 'empty', '未设置', '未知'})
+
+
+def normalize_outlook_authorization_type(value: Any, *, strict: bool = False) -> str:
+    """规范化 Outlook OAuth 邮件授权通道；空字符串表示未设置。"""
+    text = str(value or '').strip().lower()
+    if not text or text in _OUTLOOK_AUTHORIZATION_UNSET_ALIASES:
+        return ''
+    if text in OUTLOOK_AUTHORIZATION_TYPES:
+        return text
+    if strict:
+        raise ValueError(f'非法 Outlook 授权类型: {value}')
+    return ''
 
 
 def infer_provider_from_email(email_addr: str) -> str:
@@ -1089,6 +1177,7 @@ def sanitize_error_details(details: Optional[str]) -> str:
         return ""
     sanitized = details
     patterns = [
+        (r'(?i)(\b(?:https?|socks4|socks5h?)://)[^/\s:@]+:[^@\s/]+@', r'\1***:***@'),
         (r'(?i)(bearer\s+)[A-Za-z0-9\-._~\+/]+=*', r'\1***'),
         (r'(?i)(refresh_token|access_token|token|password|passwd|secret)\s*[:=]\s*\"?[A-Za-z0-9\-._~\+/]+=*\"?', r'\1=***'),
         (r'(?i)(\"refresh_token\"\s*:\s*\")[^\"]+(\"?)', r'\1***\2'),
@@ -1287,6 +1376,8 @@ def init_db():
             status TEXT DEFAULT 'active',
             account_type TEXT DEFAULT 'outlook',
             provider TEXT DEFAULT 'outlook',
+            authorization_type TEXT NOT NULL DEFAULT '',
+            graph_token_scope TEXT NOT NULL DEFAULT '',
             imap_host TEXT,
             imap_port INTEGER DEFAULT 993,
             imap_password TEXT,
@@ -1296,8 +1387,10 @@ def init_db():
             fallback_proxy_url_1 TEXT DEFAULT '',
             fallback_proxy_url_2 TEXT DEFAULT '',
             last_refresh_at TIMESTAMP,
+            last_refresh_success_at TIMESTAMP,
             last_refresh_status TEXT DEFAULT 'never',
             last_refresh_error TEXT,
+            last_refresh_token_rotated INTEGER,
             refresh_token_updated_at TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1432,10 +1525,16 @@ def init_db():
             refresh_type TEXT DEFAULT 'manual',
             status TEXT NOT NULL,
             error_message TEXT,
+            token_rotated INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
         )
     ''')
+
+    cursor.execute('PRAGMA table_info(account_refresh_logs)')
+    refresh_log_columns = [column[1] for column in cursor.fetchall()]
+    if 'token_rotated' not in refresh_log_columns:
+        cursor.execute('ALTER TABLE account_refresh_logs ADD COLUMN token_rotated INTEGER')
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS token_refresh_state (
@@ -1515,8 +1614,12 @@ def init_db():
             account_id INTEGER NOT NULL,
             token_hash TEXT UNIQUE NOT NULL,
             token_encrypted TEXT NOT NULL,
+            access_code_hash TEXT,
             expires_at TIMESTAMP,
             never_expires INTEGER NOT NULL DEFAULT 0,
+            max_email_count INTEGER CHECK (
+                max_email_count IS NULL OR (max_email_count BETWEEN 1 AND 50)
+            ),
             revoked_at TIMESTAMP,
             last_accessed_at TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1532,6 +1635,12 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_email_share_links_status
         ON email_share_links(revoked_at, expires_at, never_expires)
     ''')
+    cursor.execute("PRAGMA table_info(email_share_links)")
+    email_share_columns = [col[1] for col in cursor.fetchall()]
+    if 'max_email_count' not in email_share_columns:
+        cursor.execute('ALTER TABLE email_share_links ADD COLUMN max_email_count INTEGER')
+    if 'access_code_hash' not in email_share_columns:
+        cursor.execute('ALTER TABLE email_share_links ADD COLUMN access_code_hash TEXT')
 
     # 创建审计日志表
     cursor.execute('''
@@ -1700,6 +1809,9 @@ def init_db():
             status TEXT DEFAULT 'active',
             remark TEXT DEFAULT '',
             source TEXT DEFAULT 'external_api',
+            group_id INTEGER DEFAULT 1,
+            proxy_url TEXT DEFAULT '',
+            tag_ids TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -1708,6 +1820,14 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_outlook_upload_email
         ON outlook_upload_accounts(email)
     ''')
+    cursor.execute("PRAGMA table_info(outlook_upload_accounts)")
+    upload_columns = [col[1] for col in cursor.fetchall()]
+    if 'group_id' not in upload_columns:
+        cursor.execute('ALTER TABLE outlook_upload_accounts ADD COLUMN group_id INTEGER DEFAULT 1')
+    if 'proxy_url' not in upload_columns:
+        cursor.execute("ALTER TABLE outlook_upload_accounts ADD COLUMN proxy_url TEXT DEFAULT ''")
+    if 'tag_ids' not in upload_columns:
+        cursor.execute("ALTER TABLE outlook_upload_accounts ADD COLUMN tag_ids TEXT DEFAULT ''")
 
     # 检查并添加缺失的列（数据库迁移）
     cursor.execute("PRAGMA table_info(accounts)")
@@ -1729,12 +1849,34 @@ def init_db():
         cursor.execute("ALTER TABLE accounts ADD COLUMN last_refresh_status TEXT DEFAULT 'never'")
     if 'last_refresh_error' not in columns:
         cursor.execute('ALTER TABLE accounts ADD COLUMN last_refresh_error TEXT')
+    if 'last_refresh_token_rotated' not in columns:
+        cursor.execute('ALTER TABLE accounts ADD COLUMN last_refresh_token_rotated INTEGER')
+    if 'last_refresh_success_at' not in columns:
+        cursor.execute('ALTER TABLE accounts ADD COLUMN last_refresh_success_at TIMESTAMP')
+        cursor.execute('''
+            UPDATE accounts
+            SET last_refresh_success_at = (
+                SELECT MAX(l.created_at)
+                FROM account_refresh_logs l
+                WHERE l.account_id = accounts.id AND l.status = 'success'
+            )
+        ''')
+        cursor.execute('''
+            UPDATE accounts
+            SET last_refresh_success_at = last_refresh_at
+            WHERE last_refresh_status = 'success' AND last_refresh_at IS NOT NULL
+              AND (last_refresh_success_at IS NULL OR last_refresh_at > last_refresh_success_at)
+        ''')
     if 'refresh_token_updated_at' not in columns:
         cursor.execute('ALTER TABLE accounts ADD COLUMN refresh_token_updated_at TIMESTAMP')
     if 'account_type' not in columns:
         cursor.execute("ALTER TABLE accounts ADD COLUMN account_type TEXT DEFAULT 'outlook'")
     if 'provider' not in columns:
         cursor.execute("ALTER TABLE accounts ADD COLUMN provider TEXT DEFAULT 'outlook'")
+    if 'authorization_type' not in columns:
+        cursor.execute("ALTER TABLE accounts ADD COLUMN authorization_type TEXT NOT NULL DEFAULT ''")
+    if 'graph_token_scope' not in columns:
+        cursor.execute("ALTER TABLE accounts ADD COLUMN graph_token_scope TEXT NOT NULL DEFAULT ''")
     if 'imap_host' not in columns:
         cursor.execute('ALTER TABLE accounts ADD COLUMN imap_host TEXT')
     if 'imap_port' not in columns:
@@ -1798,6 +1940,17 @@ def init_db():
     retained_normal_mail_columns = {row[1] for row in cursor.fetchall()}
     if 'received_at_sort' not in retained_normal_mail_columns:
         cursor.execute('ALTER TABLE retained_normal_mail_messages ADD COLUMN received_at_sort REAL DEFAULT 0')
+
+    if not cursor.execute("SELECT 1 FROM settings WHERE key = 'imap_uid_identity_cache_migrated'").fetchone():
+        # 旧 IMAP 缓存可能已错配：失效后重新同步，保留原始正文记录供恢复。
+        cursor.execute('''
+            UPDATE retained_normal_mail_messages
+            SET list_cached = 0, body_cached = 0, body_preview = ''
+            WHERE id_mode = 'sequence'
+               OR (id_mode = 'uid' AND provider_message_id NOT LIKE 'imap:%')
+               OR (id_mode = '' AND account_id IN (SELECT id FROM accounts WHERE account_type = 'imap'))
+        ''')
+        cursor.execute("INSERT INTO settings (key, value) VALUES ('imap_uid_identity_cache_migrated', '1')")
 
     cursor.execute("PRAGMA table_info(project_accounts)")
     project_account_columns = [col[1] for col in cursor.fetchall()]
@@ -2169,11 +2322,23 @@ def init_db():
     ''')
     cursor.execute('''
         INSERT OR IGNORE INTO settings (key, value)
+        VALUES ('telegram_topic_id', '')
+    ''')
+    cursor.execute('''
+        INSERT OR IGNORE INTO settings (key, value)
         VALUES ('telegram_proxy_url', '')
     ''')
     cursor.execute('''
         INSERT OR IGNORE INTO settings (key, value)
         VALUES ('wecom_webhook_url', '')
+    ''')
+    cursor.execute('''
+        INSERT OR IGNORE INTO settings (key, value)
+        VALUES ('feishu_webhook_url', '')
+    ''')
+    cursor.execute('''
+        INSERT OR IGNORE INTO settings (key, value)
+        VALUES ('feishu_sign_secret', '')
     ''')
     cursor.execute('''
         INSERT OR IGNORE INTO settings (key, value)
@@ -2403,6 +2568,16 @@ def init_db():
     # 迁移现有明文数据为加密数据
     migrate_sensitive_data(conn)
 
+    from outlook_web.icloud_store import init_icloud_schema
+    init_icloud_schema(conn)
+
+    try:
+        forwarding_store.init_schema(conn, encrypt_data, decrypt_data)
+    except Exception:
+        conn.rollback()
+        conn.close()
+        raise
+
     conn.commit()
     conn.close()
 
@@ -2586,6 +2761,38 @@ def get_all_settings() -> Dict[str, str]:
     return {row['key']: row['value'] for row in rows}
 
 
+def parse_mail_fetch_timeout_seconds(value: Any) -> Optional[int]:
+    """解析用户配置的邮件获取超时秒数。"""
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds < MAIL_FETCH_TIMEOUT_MIN_SECONDS or seconds > MAIL_FETCH_TIMEOUT_MAX_SECONDS:
+        return None
+    return seconds
+
+
+def normalize_mail_fetch_timeout_seconds(value: Any, default: int = MAIL_FETCH_TIMEOUT_DEFAULT_SECONDS) -> int:
+    """将邮件获取超时秒数限制在安全范围内。"""
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        seconds = default
+    return max(MAIL_FETCH_TIMEOUT_MIN_SECONDS, min(MAIL_FETCH_TIMEOUT_MAX_SECONDS, seconds))
+
+
+def get_mail_fetch_timeout_seconds() -> int:
+    """读取当前邮件获取整体超时秒数，优先使用系统设置，兼容环境变量。"""
+    configured_value = ''
+    if has_app_context():
+        configured_value = str(get_setting(MAIL_FETCH_TIMEOUT_SETTING_KEY, '') or '').strip()
+    if configured_value:
+        return normalize_mail_fetch_timeout_seconds(configured_value)
+    return normalize_mail_fetch_timeout_seconds(
+        os.getenv('MAIL_FETCH_OVERALL_TIMEOUT', MAIL_FETCH_TIMEOUT_DEFAULT_SECONDS)
+    )
+
+
 # ==================== 皮肤管理 ====================
 
 class SkinValidationError(ValueError):
@@ -2656,6 +2863,10 @@ def compute_static_assets_hash(relative_paths) -> str:
 
 def get_frontend_asset_hash() -> str:
     return compute_static_assets_hash(INDEX_CSS_FILES + INDEX_JS_FILES)
+
+
+def get_dompurify_asset_hash() -> str:
+    return compute_static_assets_hash((DOMPURIFY_JS_FILE,))
 
 
 def get_builtin_editorial_skin_css_path() -> Path:
@@ -3242,6 +3453,135 @@ def verify_login_password(password: str) -> bool:
     return secrets.compare_digest(str(password or ''), str(stored_password or ''))
 
 
+LOGIN_SESSION_VERSION_SETTING_KEY = 'login_session_version'
+DEFAULT_LOGIN_SESSION_VERSION = '0'
+LOGIN_SESSION_DURATION_OPTIONS = (7, 30, 90, 180)
+LOGIN_SESSION_PERMANENT_OPTION = 'permanent'
+DEFAULT_LOGIN_SESSION_DURATION_DAYS = 30
+LOGIN_SESSION_EXPIRATION_KEY = 'login_expires_at'
+
+
+class WebLoginSessionInterface(SecureCookieSessionInterface):
+    """为永久登录会话生成不会因应用默认期限提前失效的 Cookie。"""
+
+    def get_expiration_time(self, app, session):
+        if session.get(LOGIN_SESSION_EXPIRATION_KEY) == LOGIN_SESSION_PERMANENT_OPTION:
+            return datetime.max.replace(tzinfo=timezone.utc)
+        return super().get_expiration_time(app, session)
+
+
+app.session_interface = WebLoginSessionInterface()
+
+
+def get_login_session_now() -> float:
+    """获取登录 Session 使用的当前时间，便于统一校验和测试。"""
+    return time.time()
+
+
+def get_login_session_version() -> str:
+    """获取当前登录会话版本；修改登录密码后会轮换，用于使旧会话失效。"""
+    value = str(
+        get_setting(LOGIN_SESSION_VERSION_SETTING_KEY, DEFAULT_LOGIN_SESSION_VERSION)
+        or DEFAULT_LOGIN_SESSION_VERSION
+    ).strip()
+    return value or DEFAULT_LOGIN_SESSION_VERSION
+
+
+def rotate_login_session_version() -> str:
+    """轮换登录会话版本，使所有旧 Web Session 失效。"""
+    new_version = secrets.token_urlsafe(24)
+    set_setting(LOGIN_SESSION_VERSION_SETTING_KEY, new_version)
+    return new_version
+
+
+def bind_login_session_version(version: Optional[str] = None) -> None:
+    """把当前 session 绑定到指定（或最新）登录会话版本。"""
+    session['login_session_version'] = (
+        str(version) if version is not None else get_login_session_version()
+    )
+    session.modified = True
+
+
+def normalize_login_session_duration(
+    value: Any,
+    allow_default: bool = False,
+) -> Optional[Union[int, str]]:
+    """规范化登录有效期，只允许固定选项或永久有效。"""
+    if value is None:
+        return DEFAULT_LOGIN_SESSION_DURATION_DAYS if allow_default else None
+    if isinstance(value, str) and value.strip().lower() == LOGIN_SESSION_PERMANENT_OPTION:
+        return LOGIN_SESSION_PERMANENT_OPTION
+    if isinstance(value, bool) or isinstance(value, float):
+        return None
+
+    try:
+        duration_days = int(value)
+    except (TypeError, ValueError):
+        return None
+
+    if duration_days not in LOGIN_SESSION_DURATION_OPTIONS:
+        return None
+    return duration_days
+
+
+def establish_web_login_session(duration_days: Optional[Union[int, str]] = None) -> None:
+    """建立已登录 Web Session，并绑定固定或永久的登录期限。"""
+    normalized_duration = normalize_login_session_duration(
+        duration_days,
+        allow_default=duration_days is None,
+    )
+    if normalized_duration is None:
+        raise ValueError('登录有效期无效')
+
+    session['logged_in'] = True
+    session.permanent = True
+    if normalized_duration == LOGIN_SESSION_PERMANENT_OPTION:
+        session[LOGIN_SESSION_EXPIRATION_KEY] = LOGIN_SESSION_PERMANENT_OPTION
+    else:
+        session[LOGIN_SESSION_EXPIRATION_KEY] = (
+            get_login_session_now() + normalized_duration * 24 * 60 * 60
+        )
+    bind_login_session_version()
+
+
+def clear_web_login_session() -> None:
+    """清除 Web 登录状态。"""
+    session.pop('logged_in', None)
+    session.pop('login_session_version', None)
+    session.pop(LOGIN_SESSION_EXPIRATION_KEY, None)
+    session.modified = True
+
+
+def is_web_login_session_valid() -> bool:
+    """校验当前 Web Session 是否仍有效（含版本轮换和绝对过期时间）。"""
+    if not session.get('logged_in'):
+        return False
+    expected = get_login_session_version()
+    actual = session.get('login_session_version')
+    # 升级前未写入 version 的旧会话：仅在尚未发生密码轮换时保留
+    if actual is None:
+        if expected != DEFAULT_LOGIN_SESSION_VERSION:
+            return False
+    elif str(actual) != expected:
+        return False
+
+    expires_at = session.get(LOGIN_SESSION_EXPIRATION_KEY)
+    if expires_at == LOGIN_SESSION_PERMANENT_OPTION:
+        return True
+    if expires_at is None:
+        # 兼容升级前已存在的 Session：从首次通过新校验时开始计默认 30 天。
+        session[LOGIN_SESSION_EXPIRATION_KEY] = (
+            get_login_session_now() + DEFAULT_LOGIN_SESSION_DURATION_DAYS * 24 * 60 * 60
+        )
+        session.modified = True
+        return True
+
+    try:
+        return get_login_session_now() < float(expires_at)
+    except (TypeError, ValueError):
+        return False
+
+
 def get_gptmail_api_key() -> str:
     """获取 GPTMail API Key（优先从数据库读取）"""
     api_key = get_setting('gptmail_api_key')
@@ -3251,6 +3591,15 @@ def get_gptmail_api_key() -> str:
 def get_external_api_key() -> str:
     """获取对外 API Key（从数据库读取，明文存储）"""
     return get_setting('external_api_key', '')
+
+
+EXTERNAL_API_KEY_PERMISSIONS = ('readonly', 'readwrite')
+
+
+def get_external_api_key_permission() -> str:
+    """获取对外 API Key 权限级别（非法值与未配置均按只读兜底）"""
+    permission = str(get_setting('external_api_key_permission', 'readonly') or '').strip().lower()
+    return permission if permission in EXTERNAL_API_KEY_PERMISSIONS else 'readonly'
 
 
 def get_duckmail_base_url() -> str:

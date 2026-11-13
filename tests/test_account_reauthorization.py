@@ -2,6 +2,7 @@ import importlib
 import os
 import sqlite3
 import tempfile
+import urllib.parse
 import unittest
 from unittest.mock import patch
 
@@ -293,7 +294,31 @@ class AccountReauthorizationTests(unittest.TestCase):
                 self.app.config['WTF_CSRF_CHECK_DEFAULT'] = original_csrf_check_default
 
         self.assertEqual(response.status_code, 400)
+        payload = response.get_json()
+        self.assertTrue(payload.get('csrf_error'))
+        self.assertIn('CSRF', payload.get('error', ''))
         exchange_mock.assert_not_called()
+
+    def test_auth_url_route_uses_graph_only_manual_scope(self):
+        response = self.client.get('/api/oauth/auth-url')
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['client_id'], web_outlook_app.OAUTH_CLIENT_ID)
+        self.assertEqual(payload['redirect_uri'], web_outlook_app.OAUTH_REDIRECT_URI)
+
+        auth_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(payload['auth_url']).query
+        )
+        scope = auth_query['scope'][0]
+        self.assertEqual(scope, ' '.join(web_outlook_app.OAUTH_SCOPES))
+        self.assertIn('offline_access', scope)
+        self.assertIn('https://graph.microsoft.com/Mail.Read', scope)
+        self.assertIn('https://graph.microsoft.com/Mail.ReadWrite', scope)
+        self.assertIn('https://graph.microsoft.com/Mail.Send', scope)
+        self.assertIn('https://graph.microsoft.com/User.Read', scope)
+        self.assertNotIn('https://outlook.office.com/', scope)
 
     def test_exchange_token_route_keeps_existing_preview_response_shape(self):
         class FakeResponse:
@@ -322,6 +347,13 @@ class AccountReauthorizationTests(unittest.TestCase):
         self.assertEqual(payload['client_id'], web_outlook_app.OAUTH_CLIENT_ID)
         self.assertEqual(payload['token_type'], 'Bearer')
         self.assertEqual(post_mock.call_args.kwargs['data']['code'], 'preview-code')
+        scope = post_mock.call_args.kwargs['data']['scope']
+        self.assertEqual(scope, ' '.join(web_outlook_app.OAUTH_SCOPES))
+        self.assertIn('https://graph.microsoft.com/Mail.Read', scope)
+        self.assertIn('https://graph.microsoft.com/Mail.ReadWrite', scope)
+        self.assertIn('https://graph.microsoft.com/Mail.Send', scope)
+        self.assertIn('https://graph.microsoft.com/User.Read', scope)
+        self.assertNotIn('https://outlook.office.com/', scope)
 
 
 if __name__ == '__main__':

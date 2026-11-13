@@ -28,11 +28,14 @@ class ProjectRuntimeTests(unittest.TestCase):
         self.app.config['TESTING'] = True
         self.app.config['WTF_CSRF_ENABLED'] = False
         self.client = self.app.test_client()
-        with self.client.session_transaction() as sess:
-            sess['logged_in'] = True
 
         with self.app.app_context():
             web_outlook_app.init_db()
+            # 避免其他用例改密后的会话版本污染本用例的假登录态
+            web_outlook_app.set_setting(
+                web_outlook_app.LOGIN_SESSION_VERSION_SETTING_KEY,
+                web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION,
+            )
             db = web_outlook_app.get_db()
             db.execute('DELETE FROM project_account_events')
             db.execute('DELETE FROM project_accounts')
@@ -47,6 +50,10 @@ class ProjectRuntimeTests(unittest.TestCase):
             db.execute('DELETE FROM accounts')
             db.execute("DELETE FROM groups WHERE name NOT IN ('默认分组', '临时邮箱')")
             db.commit()
+
+        with self.client.session_transaction() as sess:
+            sess['logged_in'] = True
+            sess['login_session_version'] = web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION
 
     def _create_group(self, name: str) -> int:
         with self.app.app_context():
@@ -77,6 +84,93 @@ class ProjectRuntimeTests(unittest.TestCase):
             )
             db.commit()
             return int(cursor.lastrowid)
+
+    def test_batch_account_status_preserves_data_and_controls_account_eligibility(self):
+        account_id = self._insert_account('batch-status@example.com')
+        inactive_id = self._insert_account('already-inactive@example.com', status='inactive')
+        unselected_id = self._insert_account('unselected-status@example.com')
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute(
+                '''UPDATE accounts SET password = ?, refresh_token = ?, forward_enabled = 1,
+                   last_refresh_status = 'failed', last_refresh_error = 'expired' WHERE id = ?''',
+                (web_outlook_app.encrypt_data('saved-password'),
+                 web_outlook_app.encrypt_data('saved-token'), account_id),
+            )
+            db.commit()
+            before = dict(db.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone())
+            web_outlook_app.start_project('batch-status')
+
+        response = self.client.post('/api/accounts/batch-update-status', json={
+            'account_ids': [account_id, str(account_id), inactive_id, 99999999, 'invalid', -1],
+            'status': 'inactive',
+        })
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertTrue(result['success'])
+        self.assertEqual(result['updated_count'], 1)
+        self.assertEqual(result['unchanged_count'], 1)
+        self.assertEqual(result['missing_ids'], [99999999])
+        self.assertEqual(result['updated_accounts'], [{'id': account_id, 'email': before['email']}])
+
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            after = dict(db.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone())
+            self.assertEqual(after['status'], 'inactive')
+            for key in before.keys() - {'status', 'updated_at'}:
+                self.assertEqual(after[key], before[key], key)
+            self.assertEqual(web_outlook_app.query_refreshable_accounts()['total'], 1)
+            self.assertEqual({a['id'] for a in web_outlook_app.get_forwarding_enabled_accounts()}, {unselected_id})
+            claim = web_outlook_app.claim_project_account('batch-status', 'worker', 'unselected')
+            self.assertEqual(claim['account_id'], unselected_id)
+            self.assertTrue(web_outlook_app.complete_project_account_success(
+                'batch-status', unselected_id, claim['claim_token'],
+            ))
+            self.assertIsNone(web_outlook_app.claim_project_account('batch-status', 'worker', 'task'))
+
+        # 停用账号仍在主页列表中，允许批量恢复。
+        accounts = self.client.get('/api/accounts/search?q=batch-status').get_json()['accounts']
+        self.assertEqual(accounts[0]['status'], 'inactive')
+        restored = self.client.post('/api/accounts/batch-update-status', json={
+            'account_ids': [account_id, inactive_id], 'status': 'active',
+        }).get_json()
+        self.assertTrue(restored['success'])
+        self.assertEqual(restored['updated_count'], 2)
+        with self.app.app_context():
+            self.assertEqual(web_outlook_app.query_refreshable_accounts()['total'], 3)
+            self.assertEqual({a['id'] for a in web_outlook_app.get_forwarding_enabled_accounts()}, {account_id, inactive_id, unselected_id})
+            claim = web_outlook_app.claim_project_account('batch-status', 'worker', 'task')
+            self.assertIn(claim['account_id'], [account_id, inactive_id])
+
+        unchanged = self.client.post('/api/accounts/batch-update-status', json={
+            'account_ids': [account_id, inactive_id], 'status': 'active',
+        }).get_json()
+        self.assertTrue(unchanged['success'])
+        self.assertEqual(unchanged['updated_count'], 0)
+        self.assertEqual(unchanged['unchanged_count'], 2)
+
+    def test_batch_account_status_rejects_invalid_requests_and_requires_login(self):
+        account_id = self._insert_account('invalid-batch-status@example.com')
+        for payload in [
+            {}, [], {'account_ids': [account_id]},
+            {'account_ids': [account_id], 'status': 'deleted'},
+            {'account_ids': [account_id], 'status': ['inactive']},
+            {'account_ids': str(account_id), 'status': 'inactive'},
+            {'account_ids': [], 'status': 'inactive'},
+            {'account_ids': [99999999], 'status': 'inactive'},
+        ]:
+            with self.subTest(payload=payload):
+                response = self.client.post('/api/accounts/batch-update-status', json=payload)
+                self.assertEqual(response.status_code, 400)
+                self.assertFalse(response.get_json()['success'])
+        with self.app.app_context():
+            row = web_outlook_app.get_db().execute('SELECT status FROM accounts WHERE id = ?', (account_id,)).fetchone()
+            self.assertEqual(row['status'], 'active')
+        response = self.app.test_client().post('/api/accounts/batch-update-status', json={
+            'account_ids': [account_id], 'status': 'inactive',
+        })
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(response.get_json()['success'])
 
     def _set_group_sort_order(self, group_id: int, sort_order: int):
         with self.app.app_context():
@@ -133,7 +227,7 @@ class ProjectRuntimeTests(unittest.TestCase):
         self.assertTrue(payload['success'])
         return payload['data']['accounts']
 
-    def test_account_detail_hides_saved_password_fields(self):
+    def test_account_detail_returns_saved_password_fields(self):
         account_id = self._insert_account('hidden-secret@example.com')
         with self.app.app_context():
             db = web_outlook_app.get_db()
@@ -152,77 +246,42 @@ class ProjectRuntimeTests(unittest.TestCase):
         payload = response.get_json()
         self.assertTrue(payload['success'])
         account = payload['account']
-        self.assertNotIn('password', account)
-        self.assertNotIn('imap_password', account)
+        self.assertEqual(account['password'], 'saved-password')
+        self.assertEqual(account['imap_password'], 'saved-imap-password')
         self.assertTrue(account['has_password'])
         self.assertTrue(account['has_imap_password'])
 
-    def test_account_secrets_require_login_password(self):
-        account_id = self._insert_account('secret-verify@example.com')
+    def test_account_detail_logs_audit_on_view(self):
+        account_id = self._insert_account('audit-detail@example.com')
         with self.app.app_context():
             db = web_outlook_app.get_db()
             db.execute(
-                '''
-                UPDATE accounts
-                SET password = ?, imap_password = ?
-                WHERE id = ?
-                ''',
-                ('account-password', 'imap-password', account_id)
+                "UPDATE accounts SET password = ? WHERE id = ?",
+                ('secret-pw', account_id)
             )
-            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('secret-pass'))
             db.commit()
 
-        wrong_response = self.client.post(
-            f'/api/accounts/{account_id}/secrets',
-            json={'password': 'wrong-pass'}
-        )
-        self.assertEqual(wrong_response.status_code, 200)
-        wrong_payload = wrong_response.get_json()
-        self.assertFalse(wrong_payload['success'])
-        self.assertNotIn('secrets', wrong_payload)
-
-        response = self.client.post(
-            f'/api/accounts/{account_id}/secrets',
-            json={'password': 'secret-pass'}
-        )
+        response = self.client.get(f'/api/accounts/{account_id}')
         self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
-        self.assertTrue(payload['success'])
-        self.assertEqual(payload['secrets']['password'], 'account-password')
-        self.assertEqual(payload['secrets']['imap_password'], 'imap-password')
+        self.assertTrue(response.get_json()['success'])
 
-    def test_account_secrets_can_reveal_single_requested_field(self):
-        account_id = self._insert_account('single-secret@example.com')
         with self.app.app_context():
             db = web_outlook_app.get_db()
-            db.execute(
-                '''
-                UPDATE accounts
-                SET password = ?, imap_password = ?
-                WHERE id = ?
-                ''',
-                ('account-password', 'imap-password', account_id)
-            )
-            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('secret-pass'))
-            db.commit()
+            logs = db.execute(
+                "SELECT * FROM audit_logs WHERE resource_type = 'account' AND resource_id = ? ORDER BY id DESC LIMIT 1",
+                (str(account_id),)
+            ).fetchone()
+        self.assertIsNotNone(logs)
+        self.assertEqual(logs['action'], 'view_account_detail')
+        self.assertIn('audit-detail@example.com', logs['details'])
 
+    def test_account_secrets_endpoint_removed(self):
+        account_id = self._insert_account('removed-secrets@example.com')
         response = self.client.post(
             f'/api/accounts/{account_id}/secrets',
-            json={'password': 'secret-pass', 'field': 'password'}
+            json={'password': 'any'}
         )
-        self.assertEqual(response.status_code, 200)
-        payload = response.get_json()
-        self.assertTrue(payload['success'])
-        self.assertEqual(payload['secrets'], {'password': 'account-password'})
-
-        invalid_response = self.client.post(
-            f'/api/accounts/{account_id}/secrets',
-            json={'password': 'secret-pass', 'field': 'refresh_token'}
-        )
-        self.assertEqual(invalid_response.status_code, 400)
-        invalid_payload = invalid_response.get_json()
-        self.assertFalse(invalid_payload['success'])
-        self.assertNotIn('secrets', invalid_payload)
+        self.assertEqual(response.status_code, 404)
 
     def test_update_account_preserves_password_when_field_is_omitted(self):
         account_id = self._insert_account('preserve-password@example.com')
@@ -688,8 +747,11 @@ class ProjectRuntimeTests(unittest.TestCase):
         self.assertEqual(launch_response.status_code, 302)
         self.assertEqual(launch_response.headers['Location'], '/#settings')
 
+        with self.app.app_context():
+            expected_version = web_outlook_app.get_login_session_version()
         with anonymous_client.session_transaction() as sess:
             self.assertTrue(sess.get('logged_in'))
+            self.assertEqual(sess.get('login_session_version'), expected_version)
 
         reused_response = anonymous_client.get(payload['launch_url'], follow_redirects=False)
         self.assertEqual(reused_response.status_code, 302)
@@ -1085,6 +1147,203 @@ class ProjectRuntimeTests(unittest.TestCase):
         )
         self.assertNotIn(untagged_id, [account['id'] for account in payload['accounts']])
 
+    def test_account_list_supports_include_exclude_and_untagged_tag_filters(self):
+        tag_a_id = self._create_tag('标签 A')
+        tag_b_id = self._create_tag('标签 B')
+        tag_c_id = self._create_tag('标签 C')
+        a_only_id = self._insert_account('tag-a-only@example.com')
+        b_only_id = self._insert_account('tag-b-only@example.com')
+        a_and_b_id = self._insert_account('tag-a-and-b@example.com')
+        c_only_id = self._insert_account('tag-c-only@example.com')
+        untagged_id = self._insert_account('tag-untagged@example.com')
+
+        self._tag_account(a_only_id, tag_a_id)
+        self._tag_account(b_only_id, tag_b_id)
+        self._tag_account(a_and_b_id, tag_a_id)
+        self._tag_account(a_and_b_id, tag_b_id)
+        self._tag_account(c_only_id, tag_c_id)
+
+        def get_account_ids(query_string):
+            response = self.client.get('/api/accounts', query_string=query_string)
+            self.assertEqual(response.status_code, 200)
+            payload = response.get_json()
+            self.assertTrue(payload['success'])
+            return payload['total'], {account['id'] for account in payload['accounts']}
+
+        total, account_ids = get_account_ids({
+            'tag_ids': f'{tag_a_id},{tag_b_id}',
+            'sort_by': 'email',
+            'sort_order': 'asc',
+        })
+        self.assertEqual(total, 3)
+        self.assertEqual(account_ids, {a_only_id, b_only_id, a_and_b_id})
+
+        total, account_ids = get_account_ids([
+            ('exclude_tag_ids', str(tag_b_id)),
+            ('exclude_tag_ids', str(tag_b_id)),
+            ('sort_by', 'email'),
+            ('sort_order', 'asc'),
+        ])
+        self.assertEqual(total, 3)
+        self.assertEqual(account_ids, {a_only_id, c_only_id, untagged_id})
+
+        total, account_ids = get_account_ids({
+            'exclude_tag_ids': f'{tag_b_id},{tag_c_id}',
+            'sort_by': 'email',
+            'sort_order': 'asc',
+        })
+        self.assertEqual(total, 2)
+        self.assertEqual(account_ids, {a_only_id, untagged_id})
+
+        total, account_ids = get_account_ids([
+            ('tag_ids', str(tag_a_id)),
+            ('exclude_tag_ids', str(tag_b_id)),
+            ('sort_by', 'email'),
+            ('sort_order', 'asc'),
+        ])
+        self.assertEqual(total, 1)
+        self.assertEqual(account_ids, {a_only_id})
+
+        total, account_ids = get_account_ids({
+            'tag_ids': str(tag_a_id),
+            'include_untagged': '1',
+            'sort_by': 'email',
+            'sort_order': 'asc',
+        })
+        self.assertEqual(total, 3)
+        self.assertEqual(account_ids, {a_only_id, a_and_b_id, untagged_id})
+
+    def test_account_list_request_args_accepts_csv_repeated_and_mixed_exclude_tag_ids(self):
+        cases = (
+            ('/api/accounts?exclude_tag_ids=1,2', [1, 2]),
+            ('/api/accounts?exclude_tag_ids=1&exclude_tag_ids=2', [1, 2]),
+            ('/api/accounts?exclude_tag_ids=1,2&exclude_tag_ids=2,3', [1, 2, 3]),
+        )
+
+        for path, expected_tag_ids in cases:
+            with self.app.test_request_context(path):
+                list_args = web_outlook_app.get_account_list_request_args()
+            self.assertEqual(list_args['exclude_tag_ids'], expected_tag_ids)
+
+    def test_account_list_and_search_combine_untagged_with_multiple_excluded_tags(self):
+        tag_a_id = self._create_tag('多排除标签 A')
+        tag_b_id = self._create_tag('多排除标签 B')
+        tag_c_id = self._create_tag('多排除标签 C')
+        a_only_id = self._insert_account('multi-exclude-a-only@example.com')
+        a_and_b_id = self._insert_account('multi-exclude-a-b@example.com')
+        a_and_c_id = self._insert_account('multi-exclude-a-c@example.com')
+        b_only_id = self._insert_account('multi-exclude-b-only@example.com')
+        c_only_id = self._insert_account('multi-exclude-c-only@example.com')
+        untagged_id = self._insert_account('multi-exclude-untagged@example.com')
+
+        self._tag_account(a_only_id, tag_a_id)
+        self._tag_account(a_and_b_id, tag_a_id)
+        self._tag_account(a_and_b_id, tag_b_id)
+        self._tag_account(a_and_c_id, tag_a_id)
+        self._tag_account(a_and_c_id, tag_c_id)
+        self._tag_account(b_only_id, tag_b_id)
+        self._tag_account(c_only_id, tag_c_id)
+
+        query_string = [
+            ('tag_ids', str(tag_a_id)),
+            ('include_untagged', '1'),
+            ('exclude_tag_ids', str(tag_b_id)),
+            ('exclude_tag_ids', str(tag_c_id)),
+            ('sort_by', 'email'),
+            ('sort_order', 'asc'),
+        ]
+        response = self.client.get('/api/accounts', query_string=query_string)
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['success'])
+        self.assertEqual(payload['total'], 2)
+        self.assertEqual({account['id'] for account in payload['accounts']}, {a_only_id, untagged_id})
+
+        search_response = self.client.get('/api/accounts/search', query_string=query_string + [
+            ('q', 'multi-exclude'),
+        ])
+        self.assertEqual(search_response.status_code, 200)
+        search_payload = search_response.get_json()
+        self.assertTrue(search_payload['success'])
+        self.assertEqual(search_payload['total'], 2)
+        self.assertEqual(
+            {account['id'] for account in search_payload['accounts']},
+            {a_only_id, untagged_id},
+        )
+
+        comma_search_response = self.client.get('/api/accounts/search', query_string={
+            'q': 'multi-exclude',
+            'tag_ids': str(tag_a_id),
+            'include_untagged': '1',
+            'exclude_tag_ids': f'{tag_b_id},{tag_c_id}',
+            'sort_by': 'email',
+            'sort_order': 'asc',
+        })
+        self.assertEqual(comma_search_response.status_code, 200)
+        comma_search_payload = comma_search_response.get_json()
+        self.assertTrue(comma_search_payload['success'])
+        self.assertEqual(comma_search_payload['total'], 2)
+        self.assertEqual(
+            {account['id'] for account in comma_search_payload['accounts']},
+            {a_only_id, untagged_id},
+        )
+
+    def test_account_search_count_pagination_and_descendants_share_exclude_tag_filter(self):
+        with self.app.app_context():
+            parent_group_id = web_outlook_app.add_group('标签筛选父分组')
+            child_group_id = web_outlook_app.add_group('标签筛选子分组', parent_id=parent_group_id)
+        outside_group_id = self._create_group('标签筛选组外分组')
+        tag_a_id = self._create_tag('范围标签 A')
+        tag_b_id = self._create_tag('范围标签 B')
+        parent_a_only_id = self._insert_account('scope-parent-a@example.com', group_id=parent_group_id)
+        child_a_only_id = self._insert_account('scope-child-a@example.com', group_id=child_group_id)
+        child_a_and_b_id = self._insert_account('scope-child-a-b@example.com', group_id=child_group_id)
+        outside_a_only_id = self._insert_account('scope-outside-a@example.com', group_id=outside_group_id)
+
+        for account_id in (parent_a_only_id, child_a_only_id, child_a_and_b_id, outside_a_only_id):
+            self._tag_account(account_id, tag_a_id)
+        self._tag_account(child_a_and_b_id, tag_b_id)
+
+        list_query = [
+            ('group_id', str(parent_group_id)),
+            ('tag_ids', str(tag_a_id)),
+            ('exclude_tag_ids', str(tag_b_id)),
+            ('limit', '1'),
+            ('sort_by', 'email'),
+            ('sort_order', 'asc'),
+        ]
+        first_page_response = self.client.get('/api/accounts', query_string=list_query)
+        self.assertEqual(first_page_response.status_code, 200)
+        first_page = first_page_response.get_json()
+        self.assertTrue(first_page['success'])
+        self.assertEqual(first_page['total'], 2)
+        self.assertTrue(first_page['has_more'])
+        self.assertEqual([account['id'] for account in first_page['accounts']], [child_a_only_id])
+
+        second_page_response = self.client.get('/api/accounts', query_string=list_query + [('offset', '1')])
+        self.assertEqual(second_page_response.status_code, 200)
+        second_page = second_page_response.get_json()
+        self.assertTrue(second_page['success'])
+        self.assertEqual(second_page['total'], 2)
+        self.assertFalse(second_page['has_more'])
+        self.assertEqual([account['id'] for account in second_page['accounts']], [parent_a_only_id])
+
+        search_query = [(key, value) for key, value in list_query if key != 'limit'] + [
+            ('q', 'scope-'),
+            ('limit', '10'),
+        ]
+        search_response = self.client.get('/api/accounts/search', query_string=search_query)
+        self.assertEqual(search_response.status_code, 200)
+        search_payload = search_response.get_json()
+        self.assertTrue(search_payload['success'])
+        self.assertEqual(search_payload['total'], 2)
+        self.assertEqual(
+            {account['id'] for account in search_payload['accounts']},
+            {parent_a_only_id, child_a_only_id},
+        )
+        self.assertNotIn(child_a_and_b_id, [account['id'] for account in search_payload['accounts']])
+        self.assertNotIn(outside_a_only_id, [account['id'] for account in search_payload['accounts']])
+
     def test_add_account_without_sort_order_uses_created_at_fallback(self):
         response = self.client.post(
             '/api/accounts',
@@ -1267,6 +1526,106 @@ class ProjectRuntimeTests(unittest.TestCase):
             self.assertEqual(web_outlook_app.get_setting('webdav_backup_enabled'), 'false')
             self.assertEqual(web_outlook_app.get_setting('webdav_backup_url'), '')
 
+    def test_change_login_password_requires_current_password(self):
+        with self.app.app_context():
+            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('current-password'))
+            web_outlook_app.set_setting(
+                web_outlook_app.LOGIN_SESSION_VERSION_SETTING_KEY,
+                web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION,
+            )
+
+        missing_current = self.client.put(
+            '/api/settings',
+            json={'login_password': 'new-password-1'},
+        )
+        self.assertEqual(missing_current.status_code, 200)
+        missing_payload = missing_current.get_json()
+        self.assertFalse(missing_payload['success'])
+        self.assertIn('当前密码', missing_payload['error'])
+
+        wrong_current = self.client.put(
+            '/api/settings',
+            json={
+                'login_password': 'new-password-1',
+                'current_login_password': 'wrong-password',
+            },
+        )
+        self.assertEqual(wrong_current.status_code, 200)
+        wrong_payload = wrong_current.get_json()
+        self.assertFalse(wrong_payload['success'])
+        self.assertIn('当前登录密码错误', wrong_payload['error'])
+
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.verify_login_password('current-password'))
+            self.assertEqual(
+                web_outlook_app.get_login_session_version(),
+                web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION,
+            )
+
+    def test_change_login_password_invalidates_other_sessions(self):
+        with self.app.app_context():
+            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('current-password'))
+            web_outlook_app.set_setting(
+                web_outlook_app.LOGIN_SESSION_VERSION_SETTING_KEY,
+                web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION,
+            )
+
+        other_client = self.app.test_client()
+        with other_client.session_transaction() as sess:
+            sess['logged_in'] = True
+            sess['login_session_version'] = web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION
+
+        with self.client.session_transaction() as sess:
+            sess['logged_in'] = True
+            sess['login_session_version'] = web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION
+
+        try:
+            response = self.client.put(
+                '/api/settings',
+                json={
+                    'login_password': 'new-password-1',
+                    'current_login_password': 'current-password',
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            payload = response.get_json()
+            self.assertTrue(payload['success'], msg=payload.get('error'))
+            self.assertIn('登录密码', payload.get('message', ''))
+
+            with self.app.app_context():
+                self.assertTrue(web_outlook_app.verify_login_password('new-password-1'))
+                self.assertFalse(web_outlook_app.verify_login_password('current-password'))
+                new_version = web_outlook_app.get_login_session_version()
+                self.assertNotEqual(new_version, web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION)
+
+            with self.client.session_transaction() as sess:
+                self.assertTrue(sess.get('logged_in'))
+                self.assertEqual(sess.get('login_session_version'), new_version)
+
+            current_still_ok = self.client.get('/api/settings')
+            self.assertEqual(current_still_ok.status_code, 200)
+            self.assertTrue(current_still_ok.get_json()['success'])
+
+            other_blocked = other_client.get('/api/settings')
+            self.assertEqual(other_blocked.status_code, 401)
+            other_payload = other_blocked.get_json()
+            self.assertFalse(other_payload['success'])
+            self.assertTrue(other_payload.get('need_login'))
+
+            with other_client.session_transaction() as sess:
+                self.assertFalse(sess.get('logged_in'))
+                self.assertIsNone(sess.get('login_session_version'))
+        finally:
+            with self.app.app_context():
+                web_outlook_app.set_setting(
+                    web_outlook_app.LOGIN_SESSION_VERSION_SETTING_KEY,
+                    web_outlook_app.DEFAULT_LOGIN_SESSION_VERSION,
+                )
+                web_outlook_app.set_setting(
+                    'login_password',
+                    web_outlook_app.hash_password('current-password'),
+                )
+
     def test_webdav_backup_settings_save_with_login_password(self):
         with self.app.app_context():
             web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('current-password'))
@@ -1397,6 +1756,105 @@ class ProjectRuntimeTests(unittest.TestCase):
             ]
         )
         self.assertNotIn('third-selected-export@example.com', response.get_data(as_text=True))
+
+    def test_export_selected_upload_accounts(self):
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM outlook_upload_accounts')
+            cursor1 = db.execute(
+                "INSERT INTO outlook_upload_accounts (email, password) VALUES (?, ?)",
+                ('upload-a@example.com', web_outlook_app.encrypt_data('pass-aaa'))
+            )
+            upload_id_a = cursor1.lastrowid
+            cursor2 = db.execute(
+                "INSERT INTO outlook_upload_accounts (email, password) VALUES (?, ?)",
+                ('upload-b@example.com', web_outlook_app.encrypt_data('pass-bbb'))
+            )
+            upload_id_b = cursor2.lastrowid
+            db.execute(
+                "INSERT INTO outlook_upload_accounts (email, password) VALUES (?, ?)",
+                ('upload-c@example.com', web_outlook_app.encrypt_data('pass-ccc'))
+            )
+            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('export-pass2'))
+            db.commit()
+
+        verify_response = self.client.post('/api/export/verify', json={'password': 'export-pass2'})
+        self.assertEqual(verify_response.status_code, 200)
+        verify_payload = verify_response.get_json()
+        self.assertTrue(verify_payload['success'])
+
+        response = self.client.post('/api/outlook-upload-accounts/export-selected', json={
+            'account_ids': [upload_id_a, upload_id_b, 999999],
+            'verify_token': verify_payload['verify_token'],
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('text/plain', response.content_type)
+        self.assertIn('upload_accounts_', response.headers.get('Content-Disposition', ''))
+        lines = response.get_data(as_text=True).splitlines()
+        self.assertIn('upload-a@example.com----pass-aaa--------', lines)
+        self.assertIn('upload-b@example.com----pass-bbb--------', lines)
+        self.assertNotIn('upload-c@example.com----pass-ccc', '\n'.join(lines))
+
+    def test_export_selected_upload_accounts_decrypts_refresh_token(self):
+        # Regression: the export must emit the plaintext refresh_token, never the
+        # stored 'enc:' ciphertext, or external consumers (e.g. the registration
+        # tool) send garbage to Microsoft and get AADSTS9002313 / invalid_grant.
+        with self.app.app_context():
+            db = web_outlook_app.get_db()
+            db.execute('DELETE FROM outlook_upload_accounts')
+            db.execute(
+                '''
+                INSERT INTO accounts (
+                    email, password, client_id, refresh_token,
+                    group_id, remark, status, account_type, provider,
+                    imap_host, imap_port, imap_password, forward_enabled
+                )
+                VALUES (?, '', ?, ?, 1, '', 'active', 'outlook', 'outlook', '', 993, '', 0)
+                ''',
+                (
+                    'upload-enc@example.com',
+                    'client-guid',
+                    web_outlook_app.encrypt_data('plain-refresh-token'),
+                ),
+            )
+            cursor = db.execute(
+                "INSERT INTO outlook_upload_accounts (email, password) VALUES (?, ?)",
+                ('upload-enc@example.com', web_outlook_app.encrypt_data('pass-enc')),
+            )
+            upload_id = cursor.lastrowid
+            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('export-pass4'))
+            db.commit()
+
+        verify_response = self.client.post('/api/export/verify', json={'password': 'export-pass4'})
+        verify_payload = verify_response.get_json()
+
+        response = self.client.post('/api/outlook-upload-accounts/export-selected', json={
+            'account_ids': [upload_id],
+            'verify_token': verify_payload['verify_token'],
+        })
+
+        self.assertEqual(response.status_code, 200)
+        content = response.get_data(as_text=True)
+        self.assertIn(
+            'upload-enc@example.com----pass-enc----client-guid----plain-refresh-token',
+            content,
+        )
+        self.assertNotIn('enc:', content)
+
+    def test_export_selected_upload_accounts_empty_ids_returns_400(self):
+        with self.app.app_context():
+            web_outlook_app.set_setting('login_password', web_outlook_app.hash_password('export-pass3'))
+
+        verify_response = self.client.post('/api/export/verify', json={'password': 'export-pass3'})
+        verify_payload = verify_response.get_json()
+
+        response = self.client.post('/api/outlook-upload-accounts/export-selected', json={
+            'account_ids': [],
+            'verify_token': verify_payload['verify_token'],
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()['success'])
 
     def test_run_webdav_backup_uploads_all_group_export_file(self):
         self._insert_account('backup-upload@example.com', group_id=1)
@@ -1830,6 +2288,7 @@ class ProjectRuntimeTests(unittest.TestCase):
             'inbox',
             'custom',
             '',
+            preferred_id_mode='uid',
         )
 
     def test_imap_attachment_detail_and_download_route(self):
@@ -1887,13 +2346,13 @@ class ProjectRuntimeTests(unittest.TestCase):
 
             def uid(self, command, *args, **_kwargs):
                 if command == 'FETCH':
-                    return 'OK', [(b'1 (RFC822 {256}', raw_email)]
+                    return 'OK', [(b'1 (UID 1 RFC822 {256}', raw_email)]
                 if command == 'SEARCH':
                     return 'OK', [b'1']
                 return 'OK', [b'']
 
             def fetch(self, *_args, **_kwargs):
-                return 'OK', [(b'1 (RFC822 {256}', raw_email)]
+                return 'OK', [(b'1 (UID 1 RFC822 {256}', raw_email)]
 
             def logout(self):
                 self.logged_out = True
@@ -1901,7 +2360,7 @@ class ProjectRuntimeTests(unittest.TestCase):
 
         mail = AttachmentMail()
         with patch.object(web_outlook_app, 'create_imap_connection', return_value=mail):
-            detail_response = self.client.get('/api/email/user@example.com/msg-1?method=imap&folder=inbox')
+            detail_response = self.client.get('/api/email/user@example.com/1?method=imap&folder=inbox')
             self.assertEqual(detail_response.status_code, 200)
             detail_payload = detail_response.get_json()
             self.assertTrue(detail_payload['success'])
@@ -1909,12 +2368,12 @@ class ProjectRuntimeTests(unittest.TestCase):
             self.assertEqual(detail_payload['email']['attachments'][0]['name'], 'report.txt')
             self.assertEqual(detail_payload['email']['body'], 'body line 1\nbody line 2\n')
 
-            download_response = self.client.get('/api/email/user@example.com/msg-1/attachments/attachment-1?method=imap&folder=inbox')
+            download_response = self.client.get('/api/email/user@example.com/1/attachments/attachment-1?method=imap&folder=inbox')
             self.assertEqual(download_response.status_code, 200)
             self.assertEqual(download_response.data, b'attachment body')
             self.assertIn("filename*=UTF-8''report.txt", download_response.headers.get('Content-Disposition', ''))
 
-            zip_response = self.client.get('/api/email/user@example.com/msg-1/attachments/download-all?method=imap&folder=inbox')
+            zip_response = self.client.get('/api/email/user@example.com/1/attachments/download-all?method=imap&folder=inbox')
             self.assertEqual(zip_response.status_code, 200)
             self.assertEqual(zip_response.mimetype, 'application/zip')
             self.assertIn("filename*=UTF-8''attachments.zip", zip_response.headers.get('Content-Disposition', ''))
@@ -1975,7 +2434,7 @@ class FrontendAccountSearchScopeTests(unittest.TestCase):
         self.assertNotIn("setAccountSearchScope('group');", empty_branch)
         self.assertIn('loadAccountsByGroup(currentGroupId, forceRefresh);', empty_branch)
 
-    def test_search_scope_change_only_researches_when_query_exists(self):
+    def test_search_scope_change_researches_when_query_exists_or_has_tag_filters(self):
         groups_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '02-groups.js').read_text(encoding='utf-8')
         function_start = groups_js.index('function handleAccountSearchScopeChange')
         function_end = groups_js.index('function handleAccountPageSizeChange', function_start)
@@ -1983,7 +2442,7 @@ class FrontendAccountSearchScopeTests(unittest.TestCase):
 
         self.assertIn('setAccountSearchScope(value);', function_source)
         self.assertIn('if (searchQuery && !isTempEmailGroup) {', function_source)
-        self.assertNotIn('refreshVisibleAccountList(true);', function_source)
+        self.assertIn('refreshVisibleAccountList(true);', function_source)
 
     def test_account_search_input_is_saved_and_restored(self):
         core_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '01-core.js').read_text(encoding='utf-8')
@@ -2018,25 +2477,35 @@ class FrontendAccountListPreferenceTests(unittest.TestCase):
         tags_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '09-tags.js').read_text(encoding='utf-8')
 
         self.assertIn("const ACCOUNT_TAG_FILTER_STORAGE_KEY = 'outlook_account_tag_filters';", groups_js)
+        self.assertIn("const ACCOUNT_TAG_EXCLUDE_FILTER_STORAGE_KEY = 'outlook_account_tag_exclude_filters';", groups_js)
         self.assertIn('function loadAccountTagFilterPreference()', groups_js)
         self.assertIn('function saveAccountTagFilterPreference()', groups_js)
+        self.assertIn('function loadAccountTagExcludeFilterPreference()', groups_js)
+        self.assertIn('function saveAccountTagExcludeFilterPreference()', groups_js)
         self.assertIn('selectedTagFilters = loadAccountTagFilterPreference();', groups_js)
+        self.assertIn('excludedTagFilters = loadAccountTagExcludeFilterPreference();', groups_js)
 
-        tag_change_start = groups_js.index('function handleTagFilterChange()')
-        tag_change_end = groups_js.index('// 防抖函数', tag_change_start)
+        tag_change_start = groups_js.index('function applyAccountTagFilterChange()')
+        tag_change_end = groups_js.index('function setAccountTagFilterSelection', tag_change_start)
         tag_change_source = groups_js[tag_change_start:tag_change_end]
         self.assertIn('saveAccountTagFilterPreference();', tag_change_source)
+        self.assertIn('saveAccountTagExcludeFilterPreference();', tag_change_source)
+        self.assertIn('syncAccountTagFilterOptions();', tag_change_source)
 
         load_tags_start = tags_js.index('async function loadTags()')
-        load_tags_end = tags_js.index('function getSelectedTagFilterItems()', load_tags_start)
+        load_tags_end = tags_js.index('function getTagFilterSummaryText()', load_tags_start)
         load_tags_source = tags_js[load_tags_start:load_tags_end]
-        self.assertIn('loadAccountTagFilterPreference()', load_tags_source)
+        self.assertIn('pruneAccountTagFilterSelections();', load_tags_source)
         self.assertIn('saveAccountTagFilterPreference();', load_tags_source)
+        self.assertIn('saveAccountTagExcludeFilterPreference();', load_tags_source)
 
         clear_start = tags_js.index('function clearTagFilterSelection')
         clear_end = tags_js.index('// 更新标签筛选下拉框', clear_start)
         clear_source = tags_js[clear_start:clear_end]
-        self.assertIn('saveAccountTagFilterPreference();', clear_source)
+        self.assertIn('excludedTagFilters = new Set();', clear_source)
+        self.assertIn('handleTagFilterChange();', clear_source)
+        self.assertNotIn('UNTAGGED_TAG_FILTER', tags_js)
+        self.assertNotIn('include_untagged', groups_js)
 
 
 class FrontendEmailListSecurityTests(unittest.TestCase):
@@ -2061,24 +2530,30 @@ class FrontendEmailListSecurityTests(unittest.TestCase):
     def test_detail_load_error_message_is_rendered_as_text(self):
         self.assertNotIn("${data.error && data.error.message ? data.error.message : '加载失败'}", self.emails_js)
         self.assertIn("const errorText = container.querySelector('.empty-state-text');", self.emails_js)
-        self.assertIn("errorText.textContent = data.error && data.error.message ? data.error.message : '加载失败';", self.emails_js)
+        self.assertIn('const detailErrorMessage = data.error?.message', self.emails_js)
+        self.assertIn("|| '加载失败';", self.emails_js)
+        self.assertIn('errorText.textContent = detailErrorMessage;', self.emails_js)
 
     def test_delete_emails_removes_matching_cached_rows_and_preserves_unrelated_detail(self):
         self.assertIn('function removeDeletedEmailsFromCachedLists(deletedIds, account = currentAccount)', self.emails_js)
         self.assertIn('cacheValue.emails = cacheValue.emails.filter(email => !normalizedIds.has(String(email.id)));', self.emails_js)
         self.assertIn('removeDeletedEmailsFromCachedLists(deletedIds);', self.emails_js)
         self.assertIn('if (currentEmailDetail && deletedIds.has(String(currentEmailDetail.id)))', self.emails_js)
+        self.assertIn('function buildEmailDeleteItems(sourceItems)', self.emails_js)
+        self.assertIn('items', self.emails_js)
+        self.assertIn('method: getRemoteMailboxMethodFallback()', self.emails_js)
+        self.assertIn('await deleteEmails(getSelectedEmailItems());', self.emails_js)
+        self.assertIn('await deleteEmails([currentEmailDetail]);', self.emails_js)
 
 
 class FrontendEmailBodyRetentionAndIframeTests(unittest.TestCase):
     def setUp(self):
         self.emails_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '05-emails.js').read_text(encoding='utf-8')
 
-    def test_body_retention_failed_requests_are_retryable(self):
-        self.assertIn('const requestedKeys = items', self.emails_js)
-        self.assertIn('requestedKeys.forEach(key => requestedBodyRetentionKeys.add(key));', self.emails_js)
-        self.assertIn('requestedKeys.forEach(key => requestedBodyRetentionKeys.delete(key));', self.emails_js)
-        self.assertIn('if (data && data.success === false)', self.emails_js)
+    def test_bodies_are_fetched_on_detail_requests_instead_of_new_row_prefetch(self):
+        self.assertNotIn("fetch('/api/emails/retain-bodies'", self.emails_js)
+        self.assertIn('function buildEmailDetailRequestUrl(', self.emails_js)
+        self.assertIn("query.set('prefer_local', '1');", self.emails_js)
 
     def test_normal_detail_iframe_resize_resources_are_cleaned(self):
         self.assertIn('const normalDetailIframeResizeResources = { timers: [], observer: null };', self.emails_js)
@@ -2148,7 +2623,7 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('scrollbar-width: thin;', settings_css)
 
     def test_forwarding_latency_settings_ui_is_present(self):
-        settings_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'dialogs-management.html').read_text(encoding='utf-8')
+        settings_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'forwarding-runtime-settings.html').read_text(encoding='utf-8')
         settings_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '07-settings.js').read_text(encoding='utf-8')
         extension_js = pathlib.Path(ROOT_DIR, 'browser-extension', 'sidepanel.js').read_text(encoding='utf-8')
 
@@ -2180,7 +2655,9 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
     def test_temp_email_list_uses_selected_tag_filters(self):
         temp_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '03-temp-emails.js').read_text(encoding='utf-8')
 
-        self.assertIn('selectedTagFilters.size > 0', temp_js)
+        self.assertIn('hasActiveTagFilters()', temp_js)
+        self.assertIn('matchesSelectedTagFilters(email.tags)', temp_js)
+        self.assertNotIn('selectedTagFilters.size > 0', temp_js)
         self.assertNotIn('selectedTagIds', temp_js)
 
     def test_temp_email_cloudflare_global_search_is_case_insensitive(self):
@@ -2356,7 +2833,7 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('const mergeResult = mergeEmailListByStableKey(', apply_block)
         self.assertIn('currentEmails = mergeResult.emails;', apply_block)
         self.assertIn('renderEmailList(currentEmails);', apply_block)
-        self.assertIn('requestBodyRetentionForNewRows(newlySyncedRows, pending.options.folder);', apply_block)
+        self.assertNotIn('requestBodyRetentionForNewRows', apply_block)
         self.assertIn('scheduleNewEmailHighlightClear();', apply_block)
 
         self.assertIn("notice.setAttribute('role', 'button');", emails_js)
@@ -2420,6 +2897,7 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         gptmail_section = settings_html.split('id="settingsAccessSection"', 1)[1].split('</section>', 1)[0]
 
         self.assertIn('GPTMail 临时邮箱设置', settings_html)
+        self.assertIn('id="settingsCurrentPassword"', general_section)
         self.assertIn('id="settingsPassword"', general_section)
         self.assertIn('id="settingsExternalApiKey"', general_section)
         self.assertIn('id="settingsShowGroupId"', general_section)
@@ -2427,18 +2905,19 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
 
         self.assertIn('id="settingsApiKey"', gptmail_section)
         self.assertNotIn('id="settingsPassword"', gptmail_section)
+        self.assertNotIn('id="settingsCurrentPassword"', gptmail_section)
         self.assertNotIn('id="settingsExternalApiKey"', gptmail_section)
 
     def test_temp_mail_settings_sections_are_placed_last(self):
         settings_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'dialogs-management.html').read_text(encoding='utf-8')
 
         self.assertLess(settings_html.index('data-target="settingsGeneralSection"'), settings_html.index('data-target="settingsRefreshSection"'))
-        self.assertLess(settings_html.index('data-target="settingsRefreshSection"'), settings_html.index('data-target="forwardingSettingsSection"'))
-        self.assertLess(settings_html.index('data-target="forwardingSettingsSection"'), settings_html.index('data-target="settingsCloudflareSection"'))
+        self.assertNotIn('data-target="forwardingSettingsSection"', settings_html)
+        self.assertLess(settings_html.index('data-target="settingsRefreshSection"'), settings_html.index('data-target="settingsCloudflareSection"'))
         self.assertLess(settings_html.index('data-target="settingsCloudflareSection"'), settings_html.index('data-target="settingsAccessSection"'))
         self.assertLess(settings_html.index('data-target="settingsAccessSection"'), settings_html.index('data-target="settingsDuckMailSection"'))
 
-        self.assertLess(settings_html.index('id="forwardingSettingsSection"'), settings_html.index('id="settingsCloudflareSection"'))
+        self.assertNotIn('id="forwardingSettingsSection"', settings_html)
         self.assertLess(settings_html.index('id="settingsCloudflareSection"'), settings_html.index('id="settingsAccessSection"'))
         self.assertLess(settings_html.index('id="settingsAccessSection"'), settings_html.index('id="settingsDuckMailSection"'))
 
@@ -2466,12 +2945,51 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('grid-column: 2;', settings_css)
         self.assertIn('grid-row: 1;', settings_css)
 
-    def test_version_popover_mentions_docker_only_online_update_setup(self):
+    def test_version_popover_exposes_windows_and_docker_online_update(self):
         layout_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'layout.html').read_text(encoding='utf-8')
+        dialogs_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'dialogs-management.html').read_text(encoding='utf-8')
+        core_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '01-core.js').read_text(encoding='utf-8')
 
-        self.assertIn('仅 Docker 版本支持在线更新', layout_html)
-        self.assertIn('README 中的「启用界面 Docker 在线更新」', layout_html)
+        self.assertIn('Windows 桌面版与启用后的 Docker 部署支持在线更新', layout_html)
         self.assertIn('https://github.com/assast/outlookEmail#readme', layout_html)
+        self.assertIn('id="appVersionWindowsUpdateBtn"', layout_html)
+        self.assertIn('id="releaseNoticeWindowsUpdateBtn"', dialogs_html)
+        self.assertIn('id="windowsUpdateProgressBar"', dialogs_html)
+        self.assertIn('id="windowsUpdateCancelBtn"', dialogs_html)
+        self.assertIn("function startWindowsUpdate()", core_js)
+        self.assertIn("function waitForWindowsUpdateRestart(targetVersion)", core_js)
+
+    def test_windows_update_progress_is_above_release_notes_and_scrolled_into_view(self):
+        dialogs_html = pathlib.Path(
+            ROOT_DIR,
+            'templates',
+            'partials',
+            'index',
+            'dialogs-management.html',
+        ).read_text(encoding='utf-8')
+        core_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '01-core.js').read_text(encoding='utf-8')
+        release_modal = dialogs_html.split('id="releaseNoticeModal"', 1)[1].split(
+            '<!-- Outlook 上传账号模态框 -->',
+            1,
+        )[0]
+
+        self.assertLess(
+            release_modal.index('id="releaseNoticeVersionSummary"'),
+            release_modal.index('id="releaseNoticeHint"'),
+        )
+        self.assertLess(
+            release_modal.index('id="releaseNoticeHint"'),
+            release_modal.index('id="windowsUpdateProgress"'),
+        )
+        self.assertLess(
+            release_modal.index('id="windowsUpdateProgress"'),
+            release_modal.index('id="releaseNoticeNotesList"'),
+        )
+        self.assertIn('function scrollWindowsUpdateProgressIntoView()', core_js)
+        self.assertIn("progressPanel.closest('.release-notice-modal-content')", core_js)
+        self.assertIn("modalContent.scrollTo({ top: 0, behavior: 'smooth' });", core_js)
+        self.assertIn("progressPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });", core_js)
+        self.assertIn('scrollWindowsUpdateProgressIntoView();', core_js)
 
     def test_version_chip_shows_upgrade_badge_markup_and_logic(self):
         layout_html = pathlib.Path(ROOT_DIR, 'templates', 'partials', 'index', 'layout.html').read_text(encoding='utf-8')
@@ -2500,7 +3018,15 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('updateButton.hidden = !(enabled && updateAvailable);', core_js)
         self.assertIn('updateButton.disabled = !available || running;', core_js)
         self.assertIn("const dockerHint = document.getElementById('releaseNoticeDockerHint');", core_js)
-        self.assertIn('dockerHint.hidden = !updateAvailable || available;', core_js)
+        self.assertIn('function refreshOnlineUpdateHint()', core_js)
+        self.assertIn('|| windowsEnabled', core_js)
+        self.assertIn('.windows-update-progress[hidden] {', pathlib.Path(
+            ROOT_DIR,
+            'static',
+            'css',
+            'index',
+            '06-modals-toast.css',
+        ).read_text(encoding='utf-8'))
         self.assertIn('.app-version-chip__upgrade-badge {', navbar_css)
         self.assertIn('background: linear-gradient(180deg, #fef3c7 0%, #fde68a 100%);', navbar_css)
         self.assertIn('color: #92400e;', navbar_css)
@@ -2532,8 +3058,8 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('id="refreshSelectedBtn"', settings_html)
         self.assertIn('id="refreshCopySelectedBtn"', settings_html)
         self.assertIn('id="refreshExportSelectedBtn"', settings_html)
-        self.assertIn('id="refreshEnableForwardingBtn"', settings_html)
-        self.assertIn('id="refreshDisableForwardingBtn"', settings_html)
+        self.assertNotIn('id="refreshEnableForwardingBtn"', settings_html)
+        self.assertNotIn('id="refreshDisableForwardingBtn"', settings_html)
         self.assertIn('id="refreshProxyBtn"', settings_html)
         self.assertIn('id="refreshAddTagBtn"', settings_html)
         self.assertIn('id="refreshRemoveTagBtn"', settings_html)
@@ -2610,6 +3136,30 @@ class FrontendTimezoneBootstrapTests(unittest.TestCase):
         self.assertIn('.refresh-account-select-checkbox', modal_css)
         self.assertIn('.refresh-filter-chip', modal_css)
         self.assertNotIn('.refresh-progress-banner', modal_css)
+
+
+class FrontendMailFetchErrorTests(unittest.TestCase):
+    def test_remote_mail_failures_keep_details_for_background_and_browser_errors(self):
+        emails_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '05-emails.js').read_text(encoding='utf-8')
+
+        self.assertIn('showBackgroundMailFetchErrorModal(options.context, fetchErrorDetails);', emails_js)
+        self.assertIn('showBackgroundMailFetchErrorModal(context, { browser: browserError });', emails_js)
+        self.assertIn('errorMessage = getFetchErrorMessage(error)', emails_js)
+
+    def test_background_mail_error_modal_is_deduplicated_with_a_cooldown(self):
+        emails_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '05-emails.js').read_text(encoding='utf-8')
+
+        self.assertIn('const BACKGROUND_MAIL_ERROR_MODAL_COOLDOWN_MS = 5 * 60 * 1000;', emails_js)
+        self.assertIn('function showBackgroundMailFetchErrorModal(context, details)', emails_js)
+        self.assertIn('now - lastBackgroundMailErrorModal.shownAt < BACKGROUND_MAIL_ERROR_MODAL_COOLDOWN_MS', emails_js)
+
+    def test_mail_error_modal_translates_proxy_and_network_scenarios(self):
+        core_js = pathlib.Path(ROOT_DIR, 'static', 'js', 'index', '01-core.js').read_text(encoding='utf-8')
+
+        self.assertIn('const reasonCode = err.reason_code || code;', core_js)
+        self.assertIn("reasonCode === 'MAIL_PROXY_FAILED'", core_js)
+        self.assertIn("reasonCode === 'MAIL_NETWORK_TIMEOUT'", core_js)
+        self.assertIn("reasonCode === 'MAIL_NETWORK_FAILED'", core_js)
 
 
 class DesktopPackagedRuntimeTests(unittest.TestCase):

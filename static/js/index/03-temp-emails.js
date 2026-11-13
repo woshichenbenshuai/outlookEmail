@@ -1,4 +1,4 @@
-        /* global accountsCache, allTags, closeMobilePanels, currentAccount, currentAccountListSource, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentMethod, currentSkip, escapeHtml, escapeJs, formatDate, groups, handleAccountSelectionCheckboxClick, handleApiError, hasMoreEmails, isLoadingMore, loadGroups, loadTags, loadTempEmails, matchesSelectedTagFilters, refreshEmails, renderAccountTagSummary, renderEmailDetail, renderEmailList, renderEmptyStateMarkup, scheduleEmailListLoadCheck, selectedTagFilters, showEmailList, showMobileEmailDetail, showToast, updateBatchActionBar, updateMobileContext, updateCurrentGroupHeader */
+        /* global accountsCache, allTags, closeMobilePanels, currentAccount, currentAccountListSource, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentMethod, currentSkip, escapeHtml, escapeJs, formatDate, groups, handleAccountSelectionCheckboxClick, handleApiError, hasActiveTagFilters, hasMoreEmails, isLoadingMore, loadGroups, loadTags, loadTempEmails, matchesSelectedTagFilters, refreshEmails, renderAccountTagSummary, renderEmailDetail, renderEmailList, renderEmptyStateMarkup, scheduleEmailListLoadCheck, setEmailListLoadingState, showEmailList, showMobileEmailDetail, showToast, updateBatchActionBar, updateGraphSendMailAvailability, updateMobileContext, updateCurrentGroupHeader */
 
         // ==================== 临时邮箱相关 ====================
 
@@ -7,6 +7,18 @@
         const CLOUDFLARE_GLOBAL_PAGE_SIZE = 50;
         let currentCloudflareGlobalChannelId = null;
         let currentCloudflareGlobalChannelName = '';
+
+        function setTempEmailListLoadingState(isLoading) {
+            if (typeof setEmailListLoadingState === 'function') {
+                setEmailListLoadingState(isLoading);
+                return;
+            }
+
+            const refreshBtn = document.querySelector('.refresh-btn');
+            if (refreshBtn) {
+                refreshBtn.disabled = isLoading;
+            }
+        }
 
         // 加载临时邮箱列表
         async function loadTempEmails(forceRefresh = false) {
@@ -88,13 +100,13 @@
                 });
             }
 
-            if (selectedTagFilters.size > 0) {
+            if (hasActiveTagFilters()) {
                 filtered = filtered.filter(email => matchesSelectedTagFilters(email.tags));
             }
 
             const currentGroup = groups.find(group => group.id === currentGroupId);
             if (searchQuery) {
-                updateCurrentGroupHeader(null, `搜索结果 (${filtered.length})`);
+                updateCurrentGroupHeader(null);
             } else if (currentGroup) {
                 updateCurrentGroupHeader(currentGroup);
             }
@@ -108,7 +120,7 @@
 
             if (filtered.length === 0 && cloudflareGlobalEntries.length === 0) {
                 const providerName = filter === 'duckmail' ? 'DuckMail' : (filter === 'cloudflare' ? 'Cloudflare' : 'GPTMail');
-                const hasAdvancedFilters = !!searchQuery || selectedTagFilters.size > 0;
+                const hasAdvancedFilters = !!searchQuery || hasActiveTagFilters();
                 const hint = hasAdvancedFilters
                     ? '未找到匹配的临时邮箱'
                     : (filter === 'all' ? '暂无临时邮箱<br>点击下方按钮生成' : `暂无 ${providerName} 邮箱`);
@@ -682,6 +694,10 @@
         // 选择临时邮箱
         function selectTempEmail(email) {
             currentAccount = email;
+            currentAccountSummary = null;
+            if (typeof updateGraphSendMailAvailability === 'function') {
+                updateGraphSendMailAvailability();
+            }
             currentCloudflareGlobalChannelId = null;
             currentCloudflareGlobalChannelName = '';
             isTempEmailGroup = true;
@@ -756,6 +772,10 @@
             currentCloudflareGlobalChannelId = Number(channelId) || null;
             currentCloudflareGlobalChannelName = channelName || '';
             currentAccount = `${CLOUDFLARE_GLOBAL_ACCOUNT_PREFIX}${currentCloudflareGlobalChannelId}`;
+            currentAccountSummary = null;
+            if (typeof updateGraphSendMailAvailability === 'function') {
+                updateGraphSendMailAvailability();
+            }
             currentMethod = 'cloudflare-admin';
             currentEmailId = null;
             currentEmailDetail = null;
@@ -865,11 +885,7 @@
             currentSkip = 0;
             hasMoreEmails = true;
 
-            const refreshBtn = document.querySelector('.refresh-btn');
-            if (refreshBtn) {
-                refreshBtn.disabled = true;
-                refreshBtn.textContent = '获取中...';
-            }
+            setTempEmailListLoadingState(true);
 
             try {
                 const data = await fetchCloudflareGlobalMessagesPage(0);
@@ -898,10 +914,7 @@
                     actionTitle: '刷新邮件列表'
                 })}`;
             } finally {
-                if (refreshBtn) {
-                    refreshBtn.disabled = false;
-                    refreshBtn.textContent = '获取邮件';
-                }
+                setTempEmailListLoadingState(false);
             }
         }
 
@@ -1048,6 +1061,10 @@
 
                     if (currentAccount === email) {
                         currentAccount = null;
+                        currentAccountSummary = null;
+                        if (typeof updateGraphSendMailAvailability === 'function') {
+                            updateGraphSendMailAvailability();
+                        }
                         document.getElementById('currentAccount').classList.remove('show');
                         document.getElementById('emailList').innerHTML = `
                             <div class="empty-state">
@@ -1087,12 +1104,7 @@
             currentEmailId = null;
             currentEmailDetail = null;
 
-            // 禁用按钮
-            const refreshBtn = document.querySelector('.refresh-btn');
-            if (refreshBtn) {
-                refreshBtn.disabled = true;
-                refreshBtn.textContent = '获取中...';
-            }
+            setTempEmailListLoadingState(true);
 
             try {
                 const response = await fetch(`/api/temp-emails/${encodeURIComponent(email)}/messages`);
@@ -1128,11 +1140,7 @@
                     actionTitle: '刷新邮件列表'
                 });
             } finally {
-                // 启用按钮
-                if (refreshBtn) {
-                    refreshBtn.disabled = false;
-                    refreshBtn.textContent = '获取邮件';
-                }
+                setTempEmailListLoadingState(false);
             }
         }
 

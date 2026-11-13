@@ -710,7 +710,7 @@
         <div class="card">
           <div class="item-title">编辑账号</div>
           <label><span>邮箱</span><input id="editEmail" value="${escapeHtml(account.email || '')}"></label>
-          <label><span>账号密码</span><input id="editPassword" value="" placeholder="${account.has_password ? '已保存，需在 Web 端验证后查看' : ''}"></label>
+          <label><span>账号密码</span><input id="editPassword" value="${escapeHtml(account.password || '')}" placeholder="可选"></label>
           <div class="row">
             <label><span>类型</span><select id="editProvider">${renderOptions(normalProviders, provider)}</select></label>
             <label><span>分组</span><select id="editGroup">${groupOptions(groups, account.group_id, false)}</select></label>
@@ -722,7 +722,7 @@
               <label><span>IMAP 主机</span><input id="editImapHost" value="${escapeHtml(account.imap_host || '')}"></label>
               <label><span>IMAP 端口</span><input id="editImapPort" type="number" value="${escapeHtml(account.imap_port || 993)}"></label>
             </div>
-            <label><span>IMAP 密码</span><input id="editImapPassword" value="" placeholder="${account.has_imap_password ? '已保存，需在 Web 端验证后查看' : ''}"></label>
+            <label><span>IMAP 密码</span><input id="editImapPassword" value="${escapeHtml(account.imap_password || '')}" placeholder="可选"></label>
           </div>
           <div class="row">
             <label><span>状态</span><select id="editStatus">${renderOptions([['active', 'active'], ['inactive', 'inactive']], account.status || 'active')}</select></label>
@@ -1037,7 +1037,7 @@
       return markNormalMailRead(config, email, item, folder);
     }
     if (action === 'delete') {
-      return deleteNormalMail(config, email, item);
+      return deleteNormalMail(config, email, item, folder);
     }
     return null;
   }
@@ -1062,12 +1062,22 @@
     }, '正在标记已读...');
   }
 
-  async function deleteNormalMail(config, email, item) {
+  async function deleteNormalMail(config, email, item, folder) {
     if (!window.confirm('确定删除这封邮件吗？')) return;
+    const targetFolder = folder || item.folder || 'inbox';
     await runAction(config, async () => {
       const payload = await Api.apiRequest(config, '/api/emails/delete', {
         method: 'POST',
-        body: { email, ids: [item.id] },
+        body: {
+          email,
+          method: getMailItemMethod(item),
+          folder: targetFolder,
+          items: [{
+            id: item.id,
+            folder: targetFolder,
+            id_mode: item.id_mode || (getMailItemMethod(item) === 'imap' ? 'uid' : 'graph'),
+          }],
+        },
         timeoutMs: 70000,
       });
       getEl('mailDetail').innerHTML = renderResult(payload);

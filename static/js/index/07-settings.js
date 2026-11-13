@@ -1,4 +1,4 @@
-        /* global accountsCache, allTags, closeAllModals, closeMobilePanels, closeNavbarActionsMenu, currentGroupId, currentGroupName, deleteCurrentAccount, ensureForwardingSettingsUI, escapeHtml, formatAbsoluteDateTime, getSelectedForwardChannels, groups, handleApiError, hideEditAccountModal, hideModal, hideSettingsModal, invalidateNormalMailRetentionCaches, isTempEmailGroup, isTempImportGroup, loadAccountsByGroup, loadCloudflareChannelsForTempEmails, loadGroups, loadTempEmails, normalizeSmtpForwardProvider, refreshVisibleAccountList, setAppTimeZone, setModalVisible, setSelectedForwardChannels, setShowAccountCreatedAt, setShowAccountSortOrder, setShowGroupId, setNormalMailLocalRetentionEnabled, showConfirmModal, showModal, showToast, syncSmtpProviderUI, toggleRefreshStrategy, updateEditAccountFields, updateImportHint */
+        /* global accountsCache, allTags, closeAllModals, closeMobilePanels, closeNavbarActionsMenu, currentGroupId, currentGroupName, deleteCurrentAccount, ensureForwardingSettingsUI, escapeHtml, formatAbsoluteDateTime, getSelectedForwardChannels, groups, handleApiError, hideEditAccountModal, hideModal, hideSettingsModal, invalidateNormalMailRetentionCaches, isTempEmailGroup, isTempImportGroup, loadAccountsByGroup, loadCloudflareChannelsForTempEmails, loadGroups, loadTempEmails, normalizeSmtpForwardProvider, refreshVisibleAccountList, setAppTimeZone, setMailFetchTimeoutSeconds, setModalVisible, setSelectedForwardChannels, setShowAccountCreatedAt, setShowAccountSortOrder, setShowGroupId, setNormalMailLocalRetentionEnabled, showConfirmModal, showModal, showToast, syncSmtpProviderUI, toggleRefreshStrategy, updateEditAccountFields, updateImportHint */
 
         // ==================== 设置相关 ====================
         let settingsScrollSyncBound = false;
@@ -11,10 +11,8 @@
         let normalMailRetentionStatusPollDelayMs = 0;
         const NORMAL_MAIL_RETENTION_STATUS_INITIAL_POLL_MS = 2000;
         const NORMAL_MAIL_RETENTION_STATUS_MAX_POLL_MS = 10000;
-        const LOCKED_ACCOUNT_SECRET_PLACEHOLDER = '已保存，验证后显示';
         let editAccountSecretState = {
-            accountId: '',
-            pendingField: ''
+            accountId: ''
         };
 
         function parseSettingsBoolean(value) {
@@ -44,121 +42,87 @@
             return `${(value / 1024 / 1024 / 1024).toFixed(1).replace(/\.0$/, '')} GB`;
         }
 
-        function resetEditSecretInput(inputId, buttonId, hasSavedValue, emptyPlaceholder = '') {
+        function getSecretMask(length) {
+            return '*'.repeat(Math.max(6, Number(length) || 0));
+        }
+
+        function getSecretEyeIcon(hidden) {
+            if (!hidden) {
+                return '\
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">\
+                        <path d="M3 3l18 18"></path>\
+                        <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path>\
+                        <path d="M9.5 5.5A10.5 10.5 0 0 1 12 5c6 0 9.5 7 9.5 7a17.6 17.6 0 0 1-2.1 3"></path>\
+                        <path d="M6.5 6.5C3.8 8.3 2.5 12 2.5 12s3.5 7 9.5 7a10 10 0 0 0 4.5-1.1"></path>\
+                    </svg>';
+            }
+            return '\
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">\
+                    <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"></path>\
+                    <circle cx="12" cy="12" r="3"></circle>\
+                </svg>';
+        }
+
+        function resetEditSecretInput(inputId, buttonId, hasSavedValue, secretValue, emptyPlaceholder = '') {
             const input = document.getElementById(inputId);
             const button = document.getElementById(buttonId);
             if (!input) return;
 
-            input.value = '';
-            input.placeholder = hasSavedValue ? LOCKED_ACCOUNT_SECRET_PLACEHOLDER : emptyPlaceholder;
+            const mask = hasSavedValue ? getSecretMask((secretValue || '').length) : '';
+            input.value = mask;
+            input.placeholder = hasSavedValue ? '' : emptyPlaceholder;
             input.dataset.secretHasSaved = hasSavedValue ? 'true' : 'false';
             input.dataset.secretLoaded = hasSavedValue ? 'false' : 'true';
+            input.dataset.secretValue = hasSavedValue ? (secretValue || '') : '';
+            input.dataset.secretMask = mask;
+            input.dataset.secretRevealed = 'false';
             if (button) {
                 button.style.display = hasSavedValue ? '' : 'none';
+                button.innerHTML = getSecretEyeIcon(true);
             }
         }
 
-        function setEditSecretInputValue(inputId, buttonId, value, emptyPlaceholder = '') {
+        function toggleEditSecretVisibility(inputId, buttonId) {
             const input = document.getElementById(inputId);
             const button = document.getElementById(buttonId);
-            if (!input) return;
+            if (!input || !button) return;
 
-            input.value = value || '';
-            input.placeholder = emptyPlaceholder;
-            input.dataset.secretHasSaved = input.value ? 'true' : 'false';
-            input.dataset.secretLoaded = 'true';
-            if (button) {
-                button.style.display = 'none';
+            const isRevealed = input.dataset.secretRevealed === 'true';
+            const isImap = inputId === 'editImapPassword';
+            const showLabel = isImap ? '显示 IMAP 密码' : '显示密码';
+            const hideLabel = isImap ? '隐藏 IMAP 密码' : '隐藏密码';
+
+            if (isRevealed) {
+                input.value = input.dataset.secretMask || '';
+                input.dataset.secretRevealed = 'false';
+                input.dataset.secretLoaded = 'false';
+                button.title = showLabel;
+                button.setAttribute('aria-label', showLabel);
+                button.innerHTML = getSecretEyeIcon(true);
+            } else {
+                input.value = input.dataset.secretValue || '';
+                input.dataset.secretRevealed = 'true';
+                input.dataset.secretLoaded = 'true';
+                button.title = hideLabel;
+                button.setAttribute('aria-label', hideLabel);
+                button.innerHTML = getSecretEyeIcon(false);
             }
         }
 
         function clearEditAccountSecrets() {
-            resetEditSecretInput('editPassword', 'revealEditPasswordBtn', false, '可选');
-            resetEditSecretInput('editImapPassword', 'revealEditImapPasswordBtn', false, '');
-            const verifyInput = document.getElementById('accountSecretVerifyPassword');
-            if (verifyInput) {
-                verifyInput.value = '';
-            }
+            resetEditSecretInput('editPassword', 'revealEditPasswordBtn', false, '', '可选');
+            resetEditSecretInput('editImapPassword', 'revealEditImapPasswordBtn', false, '', '');
             editAccountSecretState = {
-                accountId: '',
-                pendingField: ''
+                accountId: ''
             };
         }
 
         function shouldSubmitSecretInput(input) {
-            return !!input && (input.dataset.secretLoaded === 'true' || !!input.value);
-        }
-
-        function showAccountSecretVerifyModal(fieldName) {
-            const accountId = document.getElementById('editAccountId')?.value || '';
-            if (!accountId) {
-                showToast('请先打开账号编辑窗口', 'error');
-                return;
-            }
-
-            editAccountSecretState.accountId = accountId;
-            editAccountSecretState.pendingField = fieldName || '';
-            closeNavbarActionsMenu();
-            closeMobilePanels();
-            setModalVisible('accountSecretVerifyModal', true);
-
-            const verifyInput = document.getElementById('accountSecretVerifyPassword');
-            if (verifyInput) {
-                verifyInput.value = '';
-                verifyInput.focus();
-            }
-        }
-
-        function hideAccountSecretVerifyModal() {
-            hideModal('accountSecretVerifyModal');
-            const verifyInput = document.getElementById('accountSecretVerifyPassword');
-            if (verifyInput) {
-                verifyInput.value = '';
-            }
-        }
-
-        async function confirmAccountSecretVerify() {
-            const accountId = editAccountSecretState.accountId || document.getElementById('editAccountId')?.value || '';
-            const verifyInput = document.getElementById('accountSecretVerifyPassword');
-            const password = verifyInput?.value || '';
-
-            if (!accountId) {
-                showToast('请先打开账号编辑窗口', 'error');
-                return;
-            }
-            if (!password) {
-                showToast('请输入登录密码', 'error');
-                return;
-            }
-
-            try {
-                const response = await fetch(`/api/accounts/${accountId}/secrets`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        password,
-                        field: editAccountSecretState.pendingField || ''
-                    })
-                });
-                const data = await response.json();
-
-                if (!data.success) {
-                    handleApiError(data, '验证失败');
-                    return;
-                }
-
-                const secrets = data.secrets || {};
-                if (Object.prototype.hasOwnProperty.call(secrets, 'password')) {
-                    setEditSecretInputValue('editPassword', 'revealEditPasswordBtn', secrets.password || '', '可选');
-                }
-                if (Object.prototype.hasOwnProperty.call(secrets, 'imap_password')) {
-                    setEditSecretInputValue('editImapPassword', 'revealEditImapPasswordBtn', secrets.imap_password || '', '');
-                }
-                hideAccountSecretVerifyModal();
-                showToast('验证通过，已显示账号密码', 'success');
-            } catch (error) {
-                showToast('验证失败', 'error');
-            }
+            if (!input) return false;
+            if (input.dataset.secretLoaded === 'true') return true;
+            if (!input.value) return false;
+            if (input.dataset.secretMask && input.value === input.dataset.secretMask) return false;
+            return true;
         }
 
         function updateNormalMailRetentionStats(status = {}) {
@@ -1055,21 +1019,6 @@
             }
         }
 
-        function ensureEditForwardToggle() {
-            if (document.getElementById('editForwardEnabled')) return;
-            const statusGroup = document.getElementById('editStatus')?.closest('.form-group');
-            if (!statusGroup) return;
-            statusGroup.insertAdjacentHTML('afterend', `
-                <div class="form-group">
-                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                        <input type="checkbox" id="editForwardEnabled">
-                        <span class="form-label" style="margin: 0;">启用邮件转发</span>
-                    </label>
-                    <div class="form-hint">开启后会按系统设置转发到邮箱或 Telegram。</div>
-                </div>
-            `);
-        }
-
         function renderImportTagOptions() {
             const container = document.getElementById('importTagFilterOptions');
             if (!container) return;
@@ -1113,14 +1062,47 @@
         function resetImportDefaults() {
             const remarkInput = document.getElementById('importRemark');
             const statusSelect = document.getElementById('importStatus');
-            const forwardInput = document.getElementById('importForwardEnabled');
             const tagDropdown = document.getElementById('importTagFilterDropdown');
 
             if (remarkInput) remarkInput.value = '';
             if (statusSelect) statusSelect.value = 'active';
-            if (forwardInput) forwardInput.checked = false;
+            setGraphScopeFieldValue('importGraphScopeSelect', 'importGraphScopeCustom', '');
             tagDropdown?.classList.remove('open');
             renderImportTagOptions();
+        }
+
+        function syncGraphScopeCustomVisibility(selectId, customId) {
+            const select = document.getElementById(selectId);
+            const custom = document.getElementById(customId);
+            if (!select || !custom) return;
+            const isCustom = select.value === '__custom__';
+            custom.style.display = isCustom ? '' : 'none';
+            if (isCustom) custom.focus();
+        }
+
+        function resolveGraphScopeFieldValue(selectId, customId) {
+            const select = document.getElementById(selectId);
+            if (!select) return '';
+            if (select.value === '__custom__') {
+                return (document.getElementById(customId)?.value || '').trim();
+            }
+            return select.value;
+        }
+
+        function setGraphScopeFieldValue(selectId, customId, value) {
+            const select = document.getElementById(selectId);
+            const custom = document.getElementById(customId);
+            if (!select) return;
+            const normalized = String(value || '').trim();
+            const optionValues = Array.from(select.options).map(option => option.value);
+            if (normalized && !optionValues.includes(normalized)) {
+                select.value = '__custom__';
+                if (custom) custom.value = normalized;
+            } else {
+                select.value = normalized;
+                if (custom) custom.value = '';
+            }
+            if (custom) custom.style.display = select.value === '__custom__' ? '' : 'none';
         }
 
         function getImportSelectedTagIds() {
@@ -1232,7 +1214,6 @@
             const cloudflareChannelId = document.getElementById('importCloudflareChannelSelect')?.value || '';
             const imapHost = document.getElementById('importImapHost')?.value.trim() || '';
             const imapPort = parseInt(document.getElementById('importImapPort')?.value || '993', 10);
-            const forwardEnabled = !!document.getElementById('importForwardEnabled')?.checked;
             const remark = document.getElementById('importRemark')?.value.trim() || '';
             const status = document.getElementById('importStatus')?.value || 'active';
             const tagIds = getImportSelectedTagIds();
@@ -1359,10 +1340,12 @@
                             provider,
                             imap_host: imapHost,
                             imap_port: Number.isFinite(imapPort) ? imapPort : 993,
-                            forward_enabled: forwardEnabled,
                             remark,
                             status,
-                            tag_ids: tagIds
+                            tag_ids: tagIds,
+                            graph_token_scope: provider === 'outlook'
+                                ? resolveGraphScopeFieldValue('importGraphScopeSelect', 'importGraphScopeCustom')
+                                : ''
                         })
                     });
                 }
@@ -1393,7 +1376,6 @@
 
         async function showEditAccountModal(accountId) {
             try {
-                ensureEditForwardToggle();
                 const response = await fetch(`/api/accounts/${accountId}`);
                 const data = await response.json();
 
@@ -1401,13 +1383,14 @@
                     closeAllModals();
                     const acc = data.account;
                     editAccountSecretState.accountId = String(acc.id || '');
-                    editAccountSecretState.pendingField = '';
                     document.getElementById('editAccountId').value = acc.id;
                     document.getElementById('editEmail').value = acc.email || '';
-                    resetEditSecretInput('editPassword', 'revealEditPasswordBtn', !!acc.has_password, '可选');
+                    resetEditSecretInput('editPassword', 'revealEditPasswordBtn', !!acc.has_password, acc.password || '', '可选');
                     document.getElementById('editClientId').value = acc.client_id || '';
+                    document.getElementById('editAuthorizationType').value = acc.authorization_type || '';
+                    setGraphScopeFieldValue('editGraphScopeSelect', 'editGraphScopeCustom', acc.graph_token_scope || '');
                     document.getElementById('editRefreshToken').value = acc.refresh_token || '';
-                    resetEditSecretInput('editImapPassword', 'revealEditImapPasswordBtn', !!acc.has_imap_password, '');
+                    resetEditSecretInput('editImapPassword', 'revealEditImapPasswordBtn', !!acc.has_imap_password, acc.imap_password || '', '');
                     document.getElementById('editImapHost').value = acc.imap_host || '';
                     document.getElementById('editImapPort').value = acc.imap_port || 993;
                     document.getElementById('editGroupSelect').value = acc.group_id || 1;
@@ -1416,11 +1399,11 @@
                     document.getElementById('editFallbackProxyUrl2').value = acc.fallback_proxy_url_2 || '';
                     document.getElementById('editSortOrder').value = Number(acc.sort_order || 0);
                     document.getElementById('editRemark').value = acc.remark || '';
-                    document.getElementById('editAliases').value = Array.isArray(acc.aliases) ? acc.aliases.join('\n') : '';
+                    const managedAliases = new Set(acc.managed_aliases || []);
+                    document.getElementById('editAliases').value = (acc.aliases || []).filter(alias => !managedAliases.has(alias)).join('\n');
+                    document.getElementById('editManagedAliases').textContent = managedAliases.size
+                        ? `iCloud 托管别名（只读，请前往 iCloud 管理）：${[...managedAliases].join('、')}` : '';
                     document.getElementById('editStatus').value = acc.status || 'active';
-                    if (document.getElementById('editForwardEnabled')) {
-                        document.getElementById('editForwardEnabled').checked = !!acc.forward_enabled;
-                    }
                     if (document.getElementById('editProviderSelect')) {
                         document.getElementById('editProviderSelect').value = acc.provider || (acc.account_type === 'imap' ? 'custom' : 'outlook');
                     }
@@ -1454,6 +1437,10 @@
                 email: document.getElementById('editEmail').value.trim(),
                 client_id: document.getElementById('editClientId').value.trim(),
                 refresh_token: document.getElementById('editRefreshToken').value.trim(),
+                authorization_type: document.getElementById('editAuthorizationType')?.value || '',
+                graph_token_scope: isOutlook
+                    ? resolveGraphScopeFieldValue('editGraphScopeSelect', 'editGraphScopeCustom')
+                    : '',
                 account_type: isOutlook ? 'outlook' : 'imap',
                 provider,
                 imap_host: document.getElementById('editImapHost')?.value.trim() || '',
@@ -1469,7 +1456,6 @@
                     .map(item => item.trim())
                     .filter(Boolean),
                 status: document.getElementById('editStatus').value,
-                forward_enabled: !!document.getElementById('editForwardEnabled')?.checked,
                 tag_ids: getEditSelectedTagIds()
             };
             if (shouldSubmitSecretInput(passwordInput)) {
@@ -1573,6 +1559,7 @@
                         </div>
                     </div>
                     <button class="btn btn-secondary" type="button" onclick="editCloudflareChannel(${Number(channel.id)})">编辑</button>
+                    <button class="btn btn-secondary" type="button" onclick="openForwardingSource('cloudflare_worker', ${Number(channel.id)})">通知设置</button>
                 </div>
             `).join('');
         }
@@ -1813,6 +1800,9 @@
                     if (usernameInput) {
                         usernameInput.value = data.settings.login_username || 'admin';
                     }
+
+                    document.getElementById('settingsExternalApiKeyPermission').value =
+                        data.settings.external_api_key_permission === 'readwrite' ? 'readwrite' : 'readonly';
                     document.getElementById('settingsDuckmailBaseUrl').value = data.settings.duckmail_base_url || '';
                     document.getElementById('settingsDuckmailApiKey').value = data.settings.duckmail_api_key || '';
                     document.getElementById('settingsCloudflareAiEnabled').checked = String(data.settings.cloudflare_ai_username_enabled) === 'true';
@@ -1826,17 +1816,24 @@
                     document.getElementById('settingsCloudflareAiTestResult').textContent = '未测试';
                     document.getElementById('settingsAppTimezone').value = appTimeZone;
                     document.getElementById('settingsPassword').value = '';
+                    const currentPasswordInput = document.getElementById('settingsCurrentPassword');
+                    if (currentPasswordInput) currentPasswordInput.value = '';
 
                     document.getElementById('refreshIntervalDays').value = data.settings.refresh_interval_days || '30';
                     document.getElementById('refreshDelaySeconds').value = data.settings.refresh_delay_seconds || '5';
                     document.getElementById('refreshCron').value = data.settings.refresh_cron || '0 2 * * *';
                     document.getElementById('enableScheduledRefresh').checked = data.settings.enable_scheduled_refresh !== 'false';
+                    const mailFetchTimeoutSeconds = data.settings.mail_fetch_timeout_seconds || '120';
+                    document.getElementById('mailFetchTimeoutSeconds').value = mailFetchTimeoutSeconds;
+                    setMailFetchTimeoutSeconds(mailFetchTimeoutSeconds);
                     document.getElementById('settingsShowAccountCreatedAt').checked = String(data.settings.show_account_created_at) !== 'false';
                     document.getElementById('settingsShowAccountSortOrder').checked = String(data.settings.show_account_sort_order) === 'true';
                     document.getElementById('settingsShowGroupId').checked = String(data.settings.show_group_id) !== 'false';
+                    document.getElementById('settingsShowProjectManagement').checked = String(data.settings.show_project_management) === 'true';
                     const retentionEnabled = parseSettingsBoolean(data.settings.normal_mail_local_retention_enabled);
                     document.getElementById('normalMailLocalRetentionEnabled').checked = retentionEnabled;
                     setNormalMailLocalRetentionEnabled(retentionEnabled);
+                    if (typeof isDedicatedForwardingUI !== 'function' || !isDedicatedForwardingUI()) {
                     const fallbackForwardSeconds = String((parseInt(data.settings.forward_check_interval_minutes || '5', 10) || 5) * 60);
                     document.getElementById('forwardCheckIntervalSeconds').value = data.settings.forward_check_interval_seconds || fallbackForwardSeconds;
                     document.getElementById('forwardExecutionMode').value = data.settings.forward_execution_mode === 'parallel' ? 'parallel' : 'serial';
@@ -1844,6 +1841,7 @@
                     document.getElementById('forwardAccountDelaySeconds').value = data.settings.forward_account_delay_seconds || '0';
                     document.getElementById('forwardEmailWindowMinutes').value = data.settings.forward_email_window_minutes || '0';
                     document.getElementById('forwardIncludeJunkemail').checked = String(data.settings.forward_include_junkemail) === 'true';
+                    }
                     document.getElementById('settingsEmailForwardRecipient').value = data.settings.email_forward_recipient || '';
                     document.getElementById('settingsSmtpHost').value = data.settings.smtp_host || '';
                     document.getElementById('settingsSmtpPort').value = data.settings.smtp_port || '465';
@@ -1855,8 +1853,10 @@
                     document.getElementById('settingsSmtpUseSsl').checked = String(data.settings.smtp_use_ssl) !== 'false';
                     document.getElementById('settingsTelegramBotToken').value = data.settings.telegram_bot_token || '';
                     document.getElementById('settingsTelegramChatId').value = data.settings.telegram_chat_id || '';
+                    document.getElementById('settingsTelegramTopicId').value = data.settings.telegram_topic_id || '';
                     document.getElementById('settingsTelegramProxyUrl').value = data.settings.telegram_proxy_url || '';
                     document.getElementById('settingsWecomWebhookUrl').value = data.settings.wecom_webhook_url || '';
+                    setFeishuForwardingSettings(data.settings);
                     document.getElementById('webdavBackupEnabled').checked = String(data.settings.webdav_backup_enabled) === 'true';
                     document.getElementById('webdavBackupUrl').value = data.settings.webdav_backup_url || '';
                     document.getElementById('webdavBackupUsername').value = data.settings.webdav_backup_username || '';
@@ -1885,6 +1885,7 @@
             const usernameInput = document.getElementById('settingsUsername');
             const username = usernameInput ? usernameInput.value.trim() : '';
             const password = document.getElementById('settingsPassword').value;
+            const currentPassword = document.getElementById('settingsCurrentPassword')?.value || '';
             const apiKey = document.getElementById('settingsApiKey').value.trim();
             const externalApiKey = document.getElementById('settingsExternalApiKey').value.trim();
             const refreshDays = document.getElementById('refreshIntervalDays').value;
@@ -1893,12 +1894,15 @@
             const appTimeZone = document.getElementById('settingsAppTimezone').value.trim();
             const strategy = document.querySelector('input[name="refreshStrategy"]:checked').value;
             const enableScheduled = document.getElementById('enableScheduledRefresh').checked;
+            const mailFetchTimeoutSeconds = parseInt(document.getElementById('mailFetchTimeoutSeconds').value || '120', 10);
             const showAccountCreatedAt = !!document.getElementById('settingsShowAccountCreatedAt')?.checked;
             const showAccountSortOrder = !!document.getElementById('settingsShowAccountSortOrder')?.checked;
             const showGroupId = !!document.getElementById('settingsShowGroupId')?.checked;
+            const showProjectManagement = !!document.getElementById('settingsShowProjectManagement')?.checked;
             const normalMailLocalRetentionEnabled = !!document.getElementById('normalMailLocalRetentionEnabled')?.checked;
             const settings = {};
-            const forwardChannels = getSelectedForwardChannels();
+            const namedForwardingUI = typeof usesNamedForwardingSettings === 'function' && usesNamedForwardingSettings();
+            const forwardChannels = namedForwardingUI ? [] : getSelectedForwardChannels();
 
             if (usernameInput) {
                 if (!username) {
@@ -1909,11 +1913,21 @@
             }
 
             if (password) {
+                if (!currentPassword) {
+                    showToast('修改登录密码需要输入当前密码', 'error');
+                    return;
+                }
+                if (password.length < 8) {
+                    showToast('新登录密码长度至少为 8 位', 'error');
+                    return;
+                }
                 settings.login_password = password;
+                settings.current_login_password = currentPassword;
             }
 
             settings.gptmail_api_key = apiKey;
             settings.external_api_key = externalApiKey;
+            settings.external_api_key_permission = document.getElementById('settingsExternalApiKeyPermission')?.value || 'readonly';
             settings.duckmail_base_url = document.getElementById('settingsDuckmailBaseUrl').value.trim();
             settings.duckmail_api_key = document.getElementById('settingsDuckmailApiKey').value.trim();
             settings.cloudflare_ai_username_enabled = !!document.getElementById('settingsCloudflareAiEnabled')?.checked;
@@ -1947,8 +1961,10 @@
             const smtpUsername = document.getElementById('settingsSmtpUsername').value.trim();
             const telegramBotToken = document.getElementById('settingsTelegramBotToken').value.trim();
             const telegramChatId = document.getElementById('settingsTelegramChatId').value.trim();
+            const telegramTopicId = document.getElementById('settingsTelegramTopicId').value.trim();
             const telegramProxyUrl = document.getElementById('settingsTelegramProxyUrl').value.trim();
             const wecomWebhookUrl = document.getElementById('settingsWecomWebhookUrl').value.trim();
+            const feishuDraft = getFeishuForwardingDraftConfig();
             const webdavBackupSettings = getWebdavBackupFormSettings();
             const webdavBackupChanged = hasWebdavBackupSettingsChanged(webdavBackupSettings);
             const webdavBackupVerifyPassword = document.getElementById('webdavBackupVerifyPassword')?.value || '';
@@ -1965,6 +1981,11 @@
                 showToast('Invalid time zone', 'error');
                 return;
             }
+            if (Number.isNaN(mailFetchTimeoutSeconds) || mailFetchTimeoutSeconds < 30 || mailFetchTimeoutSeconds > 300) {
+                showToast('邮件获取超时必须在 30-300 秒之间', 'error');
+                return;
+            }
+            if (typeof isDedicatedForwardingUI !== 'function' || !isDedicatedForwardingUI()) {
             if (Number.isNaN(forwardSeconds) || forwardSeconds < 20 || forwardSeconds > 3600) {
                 showToast('转发轮询间隔必须在 20-3600 秒之间', 'error');
                 return;
@@ -1984,6 +2005,7 @@
             if (Number.isNaN(forwardWindowMinutes) || forwardWindowMinutes < 0 || forwardWindowMinutes > 10080) {
                 showToast('转发邮件时间范围必须在 0-10080 分钟之间', 'error');
                 return;
+            }
             }
             if (forwardChannels.includes('smtp') && !smtpRecipient) {
                 showToast('启用 SMTP 转发时必须填写转发到邮箱', 'error');
@@ -2009,8 +2031,16 @@
                 showToast('启用 TG 转发时必须填写 Telegram Chat ID', 'error');
                 return;
             }
+            if (!namedForwardingUI && telegramTopicId && !/^\d+$/.test(telegramTopicId)) {
+                showToast('Telegram Topic ID 必须是纯数字', 'error');
+                return;
+            }
             if (forwardChannels.includes('wecom') && !wecomWebhookUrl) {
                 showToast('启用企业微信转发时必须填写 Webhook 地址', 'error');
+                return;
+            }
+            if (forwardChannels.includes('feishu') && !hasFeishuWebhook(feishuDraft)) {
+                showToast('启用飞书转发时必须填写 Webhook 地址', 'error');
                 return;
             }
             if (webdavBackupChanged) {
@@ -2045,9 +2075,11 @@
             settings.use_cron_schedule = strategy === 'cron';
             settings.enable_scheduled_refresh = enableScheduled;
             settings.app_timezone = appTimeZone;
+            settings.mail_fetch_timeout_seconds = mailFetchTimeoutSeconds;
             settings.show_account_created_at = showAccountCreatedAt;
             settings.show_account_sort_order = showAccountSortOrder;
             settings.show_group_id = showGroupId;
+            settings.show_project_management = showProjectManagement;
             settings.normal_mail_local_retention_enabled = normalMailLocalRetentionEnabled;
             settings.forward_channels = forwardChannels;
             settings.forward_check_interval_seconds = forwardSeconds;
@@ -2068,8 +2100,13 @@
             settings.smtp_use_ssl = document.getElementById('settingsSmtpUseSsl').checked;
             settings.telegram_bot_token = telegramBotToken;
             settings.telegram_chat_id = telegramChatId;
+            settings.telegram_topic_id = telegramTopicId;
             settings.telegram_proxy_url = telegramProxyUrl;
             settings.wecom_webhook_url = wecomWebhookUrl;
+            settings.feishu_webhook_url = feishuDraft.webhook_url;
+            settings.feishu_sign_secret = feishuDraft.sign_secret;
+            settings.feishu_clear_sign_secret = feishuDraft.clear_sign_secret;
+            if (namedForwardingUI) omitLegacyForwardingFields(settings);
 
             if (webdavBackupChanged) {
                 Object.assign(settings, webdavBackupSettings);
@@ -2123,6 +2160,8 @@
             setShowAccountCreatedAt(showAccountCreatedAt);
             setShowAccountSortOrder(showAccountSortOrder);
             setShowGroupId(showGroupId);
+            setShowProjectManagement(showProjectManagement);
+            setMailFetchTimeoutSeconds(mailFetchTimeoutSeconds);
             setNormalMailLocalRetentionEnabled(normalMailLocalRetentionEnabled);
             if (wasRetentionEnabled && !normalMailLocalRetentionEnabled
                 && typeof invalidateNormalMailRetentionCaches === 'function') {
@@ -2159,8 +2198,46 @@
                 return;
             }
 
-            showToast('时间展示已生效，定时任务重启后生效', 'success');
+            document.getElementById('settingsPassword').value = '';
+            const currentPasswordInput = document.getElementById('settingsCurrentPassword');
+            if (currentPasswordInput) currentPasswordInput.value = '';
+
+            if (password) {
+                showToast('登录密码已更新，其他已登录设备需要重新登录', 'success');
+            } else {
+                showToast('时间展示已生效，定时任务重启后生效', 'success');
+            }
             hideSettingsModal();
+        }
+
+        function setFeishuForwardingSettings(settings) {
+            for (const [id, key] of [
+                ['settingsFeishuWebhookUrl', 'feishu_webhook_url'],
+                ['settingsFeishuSignSecret', 'feishu_sign_secret'],
+            ]) {
+                const input = document.getElementById(id);
+                input.value = '';
+                input.dataset.configured = String(!!settings[`${key}_configured`]);
+                input.placeholder = settings[`${key}_configured`]
+                    ? '已配置，留空保留；填写新值替换'
+                    : (key === 'feishu_webhook_url'
+                        ? 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                        : '可选，填写机器人签名校验密钥');
+            }
+            document.getElementById('settingsFeishuClearSignSecret').checked = false;
+        }
+
+        function getFeishuForwardingDraftConfig() {
+            return {
+                webhook_url: document.getElementById('settingsFeishuWebhookUrl').value.trim(),
+                sign_secret: document.getElementById('settingsFeishuSignSecret').value.trim(),
+                clear_sign_secret: document.getElementById('settingsFeishuClearSignSecret').checked,
+            };
+        }
+
+        function hasFeishuWebhook(draft) {
+            return !!draft.webhook_url
+                || document.getElementById('settingsFeishuWebhookUrl').dataset.configured === 'true';
         }
 
         function buildForwardingDraftConfig() {
@@ -2181,20 +2258,22 @@
                 telegram: {
                     bot_token: document.getElementById('settingsTelegramBotToken').value.trim(),
                     chat_id: document.getElementById('settingsTelegramChatId').value.trim(),
+                    topic_id: document.getElementById('settingsTelegramTopicId').value.trim(),
                     proxy_url: document.getElementById('settingsTelegramProxyUrl').value.trim(),
                 },
                 wecom: {
                     webhook_url: document.getElementById('settingsWecomWebhookUrl').value.trim(),
-                }
+                },
+                feishu: getFeishuForwardingDraftConfig(),
             };
         }
 
         async function testForwardChannel(channel) {
-            const btn = document.getElementById(
-                channel === 'smtp'
-                    ? 'testSmtpBtn'
-                    : (channel === 'telegram' ? 'testTelegramBtn' : 'testWecomBtn')
-            );
+            const buttonIds = {
+                smtp: 'testSmtpBtn', telegram: 'testTelegramBtn',
+                wecom: 'testWecomBtn', feishu: 'testFeishuBtn',
+            };
+            const btn = document.getElementById(buttonIds[channel]);
             if (!btn || btn.disabled) return;
 
             const draft = buildForwardingDraftConfig();
@@ -2224,9 +2303,18 @@
                     showToast('请先填写 Telegram Chat ID', 'error');
                     return;
                 }
+                if (draft.telegram.topic_id && !/^\d+$/.test(draft.telegram.topic_id)) {
+                    showToast('Telegram Topic ID 必须是纯数字', 'error');
+                    return;
+                }
             } else if (channel === 'wecom') {
                 if (!draft.wecom.webhook_url) {
                     showToast('请先填写企业微信 Webhook 地址', 'error');
+                    return;
+                }
+            } else if (channel === 'feishu') {
+                if (!hasFeishuWebhook(draft.feishu)) {
+                    showToast('请先填写飞书 Webhook 地址', 'error');
                     return;
                 }
             } else {
