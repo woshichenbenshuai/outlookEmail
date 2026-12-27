@@ -27,6 +27,7 @@
             mailFetchTimeoutSeconds: {{ mail_fetch_timeout_seconds | tojson }}
         };
     </script>
+    <script src="{{ url_for('static', filename='js/remote-content-policy.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/01-core.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/02-groups.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/03-temp-emails.js', v=frontend_asset_hash) }}"></script>
@@ -42,6 +43,7 @@
     <script src="{{ url_for('static', filename='js/index/13-projects.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/14-icloud.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/15-forwarding.js', v=frontend_asset_hash) }}"></script>
+    <script src="{{ url_for('static', filename='js/index/16-refresh-strategy.js', v=frontend_asset_hash) }}"></script>
 
     <!-- 全屏查看邮件模态框 -->
     <div id="fullscreenEmailModal" class="fullscreen-email-modal" onmousedown="closeFullscreenEmailOnBackdrop(event)">

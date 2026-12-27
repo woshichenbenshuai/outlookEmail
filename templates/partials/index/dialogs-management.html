@@ -14,7 +14,7 @@
                                 <li>
                                     <button type="button" class="settings-sidebar-link is-active" data-target="settingsGeneralSection" onclick="scrollSettingsSection('settingsGeneralSection', this)">
                                         <strong>常规设置</strong>
-                                        <span>登录密码、对外 API Key、时区、邮件获取超时与列表展示</span>
+                                        <span>登录密码、对外 API Key、分享链接域名、时区、邮件获取超时与列表展示</span>
                                     </button>
                                 </li>
                                 <li>
@@ -108,6 +108,12 @@
                                     <select class="form-select" id="settingsAppTimezone"></select>
                                     <div class="form-hint">影响时间展示与 Cron 调度。</div>
                                 </div>
+                                <div class="form-group settings-form-span-full">
+                                    <label class="form-label" for="settingsEmailSharePublicBaseUrl">分享链接公网地址（可选）</label>
+                                    <input type="text" class="form-input" id="settingsEmailSharePublicBaseUrl"
+                                        placeholder="https://mail.example.com">
+                                    <div class="form-hint">填写外部访问的 http(s) 域名根地址，不含路径；留空时按当前访问地址自动生成。</div>
+                                </div>
                                 <div class="form-group">
                                     <label class="form-label">邮件获取超时</label>
                                     <div class="input-inline">
@@ -191,17 +197,22 @@
                 <section class="settings-section" id="settingsRefreshSection">
                     <div class="settings-section-head">
                         <span class="settings-section-kicker">Scheduler</span>
-                        <h4>Token 刷新设置</h4>
-                        <p>控制定时刷新任务的启停、执行策略与邮箱间请求节奏。</p>
+                        <h4>旧版 Token 刷新配置</h4>
+                        <p>旧周期参数仅在独立刷新策略页选择“旧周期全量刷新”时生效；邮箱间隔适用于各类刷新操作。</p>
                     </div>
                         <div class="settings-panel settings-panel-stack">
+                        <div class="settings-note" role="note">
+                            <strong>旧策略的限制：</strong>固定周期全量刷新可能刚好错过微软返回新 Refresh Token 的时间窗口，继续使用旧令牌可能导致账号失效。新策略会每日检查临近到期账号。选择到期或停用模式后旧策略会永久关闭，旧 Cron 和周期值保留但不能重新启用。
+                            <button class="btn btn-secondary" type="button" onclick="showRefreshStrategyManagement()">打开刷新策略设置</button>
+                        </div>
+                        <div id="legacyRefreshStrategyStatus" class="settings-note" role="status">当前生效模式由独立刷新策略页面管理。</div>
                         <div class="settings-panel-grid settings-panel-grid--compact">
                             <div class="form-group">
                                 <label class="settings-toggle settings-toggle--card">
                                     <input type="checkbox" id="enableScheduledRefresh" checked>
-                                    <span class="form-label">启用定时刷新</span>
+                                    <span class="form-label">启用旧版定时刷新</span>
                                 </label>
-                                <div class="form-hint">关闭后将不会自动执行定时刷新任务。</div>
+                                <div class="form-hint">旧模式下关闭此开关会永久退役旧策略，不能重新启用；保存到期或停用模式也会自动关闭它。</div>
                             </div>
                             <div class="form-group">
                                 <label class="form-label">邮箱间刷新间隔</label>
@@ -214,20 +225,20 @@
                         </div>
 
                         <div class="form-group">
-                            <label class="form-label">刷新策略</label>
+                            <label class="form-label">旧版全量刷新触发方式</label>
                             <div class="settings-choice-row">
                                 <label class="settings-choice-card">
                                     <input type="radio" name="refreshStrategy" value="days" checked onchange="toggleRefreshStrategy()">
                                     <span class="settings-choice-card__content">
-                                        <span class="settings-choice-card__title">按天数</span>
-                                        <span class="settings-choice-card__meta">适合稳定周期刷新，例如每 30 天自动刷新一次。</span>
+                                        <span class="settings-choice-card__title">按周期全量刷新</span>
+                                        <span class="settings-choice-card__meta">每日检查周期，达到间隔后刷新全部 Outlook 账号。</span>
                                     </span>
                                 </label>
                                 <label class="settings-choice-card">
                                     <input type="radio" name="refreshStrategy" value="cron" onchange="toggleRefreshStrategy()">
                                     <span class="settings-choice-card__content">
-                                        <span class="settings-choice-card__title">Cron 表达式</span>
-                                        <span class="settings-choice-card__meta">适合需要精确控制时段、频率或周期间隔的场景。</span>
+                                        <span class="settings-choice-card__title">Cron 全量刷新</span>
+                                        <span class="settings-choice-card__meta">每次 Cron 触发时刷新全部 Outlook 账号。</span>
                                     </span>
                                 </label>
                             </div>
@@ -235,12 +246,12 @@
 
                         <div id="daysStrategyContainer" class="settings-subpanel">
                             <div class="form-group">
-                                <label class="form-label">定时刷新周期</label>
+                                <label class="form-label">旧版全量刷新周期（兼容保留）</label>
                                 <div class="input-inline">
                                     <input type="number" class="form-input" id="refreshIntervalDays" min="1" max="90" value="30" placeholder="30">
                                     <span>天</span>
                                 </div>
-                                <div class="form-hint">建议设置为 30 天，防止 Token 因 90 天未使用而过期。</div>
+                                <div class="form-hint">仅旧周期模式使用：每日检查是否已达到此全量刷新间隔；到期模式不会读取此值。</div>
                             </div>
                         </div>
 
@@ -299,7 +310,7 @@
                                 <div class="settings-note">已保存邮件：<strong id="normalMailRetentionSavedCount">0</strong></div>
                                 <div class="settings-note">已缓存正文：<strong id="normalMailRetentionCachedBodyCount">0</strong></div>
                                 <div class="settings-note">估算占用空间：<strong id="normalMailRetentionEstimatedBytes">0 B</strong></div>
-                                <div class="settings-note">SQLite 数据库大小：<strong id="normalMailRetentionDbBytes">0 B</strong></div>
+                                <div class="settings-note">数据库大小：<strong id="normalMailRetentionDbBytes">0 B</strong></div>
                             </div>
                         </div>
 
@@ -920,10 +931,7 @@
                             <span class="release-notice-badge">最新</span>
                         </div>
                         <ul>
-                            <li>修复 IMAP 删信后详情错配和旧序列号可能误删其他邮件的问题。</li>
-                            <li>Gmail、Outlook IMAP 等不支持 SORT 的邮箱现在可正常使用“仅最新 N 封”分享。</li>
-                            <li>分享继续按邮件时间验证可见范围，导入旧邮件不会因 UID 较大而被额外展示。</li>
-                            <li>升级后请刷新邮件列表；旧 IMAP 缓存会失效重建，API 客户端也需重新同步邮件 ID。</li>
+                            <li>修复 plus 地址（如 user+tag@domain）访问邮件详情、原始 MIME 和附件下载接口时返回「账号不存在」的问题，与邮件列表一致回退到主邮箱，避免验证码无法提取。</li>
                         </ul>
                     </div>
                 </div>

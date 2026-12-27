@@ -45,6 +45,10 @@
                     <span class="status-dot"></span>
                     <span id="shareStatusText">检查中</span>
                 </div>
+                <button class="theme-toggle remote-images-toggle" id="remoteImagesToggleBtn" type="button" aria-pressed="false"
+                    aria-label="不加载邮件中的远程图片" title="不加载邮件中的远程图片">
+                    <i data-lucide="image-off"></i>
+                </button>
                 <button class="theme-toggle" id="themeToggleBtn" type="button" aria-label="切换主题">
                     <i data-lucide="sun" class="sun-icon"></i>
                     <i data-lucide="moon" class="moon-icon"></i>
@@ -87,6 +91,16 @@
 
             <!-- Middle Panel: Email List -->
             <section class="email-list-panel" id="emailListPanel">
+                <div class="folder-tabs" id="shareFolderTabs" role="tablist" aria-label="邮件文件夹">
+                    <button class="folder-btn folder-tab active" type="button" data-folder="inbox" role="tab" aria-selected="true">
+                        <i data-lucide="inbox"></i>
+                        <span>收件箱</span>
+                    </button>
+                    <button class="folder-btn folder-tab" type="button" data-folder="junkemail" role="tab" aria-selected="false">
+                        <i data-lucide="shield-alert"></i>
+                        <span>垃圾邮件</span>
+                    </button>
+                </div>
                 <div class="list-search-container">
                     <div class="search-wrapper">
                         <i data-lucide="search" class="search-icon"></i>
@@ -161,6 +175,7 @@
         </div>
     </div>
 
+    <script src="{{ url_for('static', filename='js/remote-content-policy.js') }}"></script>
     <script src="{{ url_for('static', filename='js/email-share.js') }}"></script>
 </body>
 

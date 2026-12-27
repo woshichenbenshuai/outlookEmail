@@ -169,7 +169,7 @@ def test_preexisting_manual_alias_conflict_keeps_manual_ownership(client):
         assert account['id'] == client.mailbox_id and not account.get('icloud_address')
 
 
-def test_only_icloud_can_start_scheduler_when_other_features_are_disabled(client, monkeypatch):
+def test_icloud_and_forwarding_still_run_when_token_refresh_is_disabled(client, monkeypatch):
     import apscheduler.schedulers.background
     import threading
     import time
@@ -196,6 +196,6 @@ def test_only_icloud_can_start_scheduler_when_other_features_are_disabled(client
     try:
         scheduler = web.init_scheduler()
         assert scheduler.started
-        assert set(scheduler.jobs) == {f'icloud:{client.main_id}:web'}
+        assert set(scheduler.jobs) == {f'icloud:{client.main_id}:web', 'forward_mail'}
     finally:
         web.shutdown_scheduler()

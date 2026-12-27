@@ -565,9 +565,21 @@ def fetch_forward_candidates(account: Dict[str, Any], top: int = 20, folder: str
             'emails': [],
             'error': stringify_forward_error(result.get('error') or result.get('details') or '获取邮件失败'),
         }
+    request_method = str(result.get('request_method') or '').strip().lower()
+    imap_server = str(result.get('imap_server') or '').strip()
+    emails = []
+    for item in result.get('emails', []) or []:
+        candidate = dict(item)
+        if request_method:
+            candidate['_request_method'] = request_method
+        if imap_server:
+            candidate['_imap_server'] = imap_server
+        emails.append(candidate)
     return {
         'success': True,
-        'emails': result.get('emails', []),
+        'emails': emails,
+        'request_method': request_method,
+        'imap_server': imap_server,
         'error': '',
     }
 
@@ -593,7 +605,9 @@ def build_forward_cursor_reset(account: Dict[str, Any], mode: str = 'window', lo
     return None, '当前未限制转发时间范围，已清空转发游标并准备重扫最近邮件', lookback_minutes
 
 
-def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox') -> Optional[Dict[str, Any]]:
+def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox',
+                         request_method: str = '', id_mode: str = '',
+                         imap_server: str = '') -> Optional[Dict[str, Any]]:
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
     if account.get('account_type') == 'imap':
@@ -606,6 +620,26 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
             folder,
             account.get('provider', 'custom'),
             proxy_url
+        )
+        return result.get('email') if result.get('success') else None
+
+    method = str(request_method or '').strip().lower()
+    mode = str(id_mode or '').strip().lower()
+    if method == 'imap' or (not method and mode == 'uid'):
+        # Outlook 账号经 IMAP 列表拿到的 UID 必须继续走 IMAP 读取详情，
+        # 不能交给 Graph（Graph 不认识 IMAP 编号）。
+        result = get_email_detail_imap_result(
+            account['email'],
+            account.get('client_id', ''),
+            account.get('refresh_token', ''),
+            message_id,
+            folder,
+            proxy_url,
+            fallback_proxy_urls,
+            preferred_id_mode='uid',
+            strict_id_mode=True,
+            account_record=account,
+            server=imap_server,
         )
         return result.get('email') if result.get('success') else None
 
@@ -631,11 +665,7 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
 
 
 def open_forwarding_db_connection():
-    conn = sqlite3.connect(DATABASE, timeout=30)
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('PRAGMA busy_timeout = 5000')
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_database(DATABASE, timeout=30, busy_timeout=5000)
 
 
 def decrypt_forwarding_account_secrets(account: Dict[str, Any]) -> Dict[str, Any]:
@@ -881,7 +911,14 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
 
             for item_time, item in recent_emails:
                 detail_started = time.monotonic()
-                detail = fetch_forward_detail(account, item.get('id'), item.get('folder', 'inbox'))
+                detail = fetch_forward_detail(
+                    account,
+                    item.get('id'),
+                    item.get('folder', 'inbox'),
+                    request_method=item.get('_request_method', ''),
+                    id_mode=item.get('id_mode', ''),
+                    imap_server=item.get('_imap_server', ''),
+                )
                 result['detail_fetch_ms'] += elapsed_ms(detail_started)
                 if not detail:
                     result['had_processing_failure'] = True
@@ -1509,6 +1546,137 @@ def build_forwarding_poll_trigger(interval_trigger_cls, interval_seconds: Any, t
     return interval_trigger_cls(seconds=normalized_interval, timezone=timezone)
 
 
+REFRESH_STRATEGY_MODES = ('expiry', 'legacy', 'disabled')
+REFRESH_LEGACY_RETIRED_SETTING = 'refresh_legacy_strategy_retired'
+
+
+def is_legacy_refresh_strategy_available():
+    retired = get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+    legacy_enabled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
+    return not retired and legacy_enabled
+
+
+def enforce_legacy_refresh_retirement():
+    """Make an already selected new/disabled strategy permanently retire legacy refresh."""
+    mode = str(get_setting('refresh_strategy_mode', '') or '').strip().lower()
+    legacy_enabled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
+    retired = get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+    if not (retired or mode in ('expiry', 'disabled') or not legacy_enabled):
+        return False
+
+    db = get_db()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        for key, value in (
+            ('enable_scheduled_refresh', 'false'),
+            (REFRESH_LEGACY_RETIRED_SETTING, 'true'),
+        ):
+            db.execute(SETTING_UPSERT_SQL, (key, value))
+        if mode == 'legacy':
+            db.execute(SETTING_UPSERT_SQL, ('refresh_strategy_mode', 'disabled'))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return True
+
+
+def get_refresh_strategy_mode():
+    """读取新刷新模式；未配置时保留存量的启停状态并默认使用到期筛选。"""
+    mode = str(get_setting('refresh_strategy_mode', '') or '').strip().lower()
+    if mode in REFRESH_STRATEGY_MODES:
+        if mode == 'legacy' and not is_legacy_refresh_strategy_available():
+            return 'disabled'
+        return mode
+    scheduled_enabled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
+    return 'expiry' if scheduled_enabled else 'disabled'
+
+
+def register_token_refresh_job(scheduler, CronTrigger, app_tzinfo):
+    """按唯一生效模式注册 Token 定时任务。"""
+    mode = get_refresh_strategy_mode()
+    if mode == 'disabled':
+        safe_console_print("✓ Token 定时刷新已停用")
+        return False
+
+    if mode == 'legacy':
+        if not is_legacy_refresh_strategy_available():
+            safe_console_print("✓ 旧版 Token 刷新策略已关闭且不可重新启用")
+            return False
+
+        use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
+        if use_cron:
+            cron_expr = get_setting('refresh_cron', '0 2 * * *')
+            try:
+                from croniter import croniter
+                from datetime import datetime
+                croniter(cron_expr, datetime.now(app_tzinfo))
+                parts = cron_expr.split()
+                if len(parts) == 5:
+                    minute, hour, day, month, day_of_week = parts
+                    trigger = CronTrigger(
+                        minute=minute,
+                        hour=hour,
+                        day=day,
+                        month=month,
+                        day_of_week=day_of_week,
+                        timezone=app_tzinfo,
+                    )
+                    scheduler.add_job(
+                        func=scheduled_refresh_task,
+                        trigger=trigger,
+                        id='token_refresh',
+                        name='Token 定时刷新（旧周期）',
+                        replace_existing=True,
+                    )
+                    safe_console_print(f"✓ 旧版 Token 刷新任务已启动：Cron 表达式 '{cron_expr}'")
+                    return True
+                safe_console_print("⚠ 旧版 Cron 表达式格式错误，回退到每日检查")
+            except Exception as e:
+                safe_console_print(f"⚠ 旧版 Cron 表达式解析失败: {str(e)}，回退到每日检查")
+
+        scheduler.add_job(
+            func=scheduled_refresh_task,
+            trigger=CronTrigger(hour=2, minute=0, timezone=app_tzinfo),
+            id='token_refresh',
+            name='Token 定时刷新（旧周期）',
+            replace_existing=True,
+        )
+        safe_console_print(
+            f"✓ 旧版 Token 刷新任务已启动：每日检查（全量周期：{get_setting('refresh_interval_days', '30')} 天）"
+        )
+        return True
+
+    scheduler.add_job(
+        func=scheduled_refresh_task,
+        trigger=CronTrigger(hour=2, minute=0, timezone=app_tzinfo),
+        id='token_refresh',
+        name='Token 到期检查',
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    safe_console_print("✓ Token 到期检查已启动：每天凌晨 2:00 扫描到期窗口")
+    return True
+
+
+def reload_token_refresh_job():
+    """仅重载 Token 刷新 job，保留转发、备份和 iCloud 等其他任务。"""
+    scheduler = scheduler_instance
+    if scheduler is None:
+        return ensure_scheduler_started()
+
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+        with app.app_context():
+            if scheduler.get_job('token_refresh') is not None:
+                scheduler.remove_job('token_refresh')
+            return register_token_refresh_job(scheduler, CronTrigger, get_app_timezone_info())
+    except Exception as e:
+        safe_console_print(f"⚠ Token 刷新任务更新失败：{str(e)}")
+        return False
+
+
 def init_scheduler():
     """初始化定时任务调度器"""
     global scheduler_instance
@@ -1524,74 +1692,24 @@ def init_scheduler():
             import atexit
 
             with app.app_context():
+                enforce_legacy_refresh_retirement()
                 app_timezone = get_app_timezone()
                 app_tzinfo = get_app_timezone_info()
                 scheduler = BackgroundScheduler(timezone=app_tzinfo)
-                enable_scheduled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
                 jobs_added = False
+                jobs_added = register_token_refresh_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
 
-                if enable_scheduled:
-                    use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
-                    token_job_added = False
-
-                    if use_cron:
-                        cron_expr = get_setting('refresh_cron', '0 2 * * *')
-                        try:
-                            from croniter import croniter
-                            from datetime import datetime
-                            croniter(cron_expr, datetime.now(app_tzinfo))
-
-                            parts = cron_expr.split()
-                            if len(parts) == 5:
-                                minute, hour, day, month, day_of_week = parts
-                                trigger = CronTrigger(
-                                    minute=minute,
-                                    hour=hour,
-                                    day=day,
-                                    month=month,
-                                    day_of_week=day_of_week,
-                                    timezone=app_tzinfo
-                                )
-                                scheduler.add_job(
-                                    func=scheduled_refresh_task,
-                                    trigger=trigger,
-                                    id='token_refresh',
-                                    name='Token 定时刷新',
-                                    replace_existing=True
-                                )
-                                token_job_added = True
-                                jobs_added = True
-                                safe_console_print(f"✓ 定时刷新任务已启动：Cron 表达式 '{cron_expr}'")
-                            else:
-                                safe_console_print("⚠ Cron 表达式格式错误，回退到默认配置")
-                        except Exception as e:
-                            safe_console_print(f"⚠ Cron 表达式解析失败: {str(e)}，回退到默认配置")
-
-                    if not token_job_added:
-                        refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
-                        scheduler.add_job(
-                            func=scheduled_refresh_task,
-                            trigger=CronTrigger(hour=2, minute=0, timezone=app_tzinfo),
-                            id='token_refresh',
-                            name='Token 定时刷新',
-                            replace_existing=True
-                        )
-                        jobs_added = True
-                        safe_console_print(f"✓ 定时刷新任务已启动：每天凌晨 2:00 检查刷新（周期：{refresh_interval_days} 天）")
-
-                    forward_interval_seconds = normalize_forward_check_interval_seconds()
-                    scheduler.add_job(
-                        func=process_forwarding_job,
-                        trigger=build_forwarding_poll_trigger(IntervalTrigger, forward_interval_seconds, app_tzinfo),
-                        id='forward_mail',
-                        name='邮件转发轮询',
-                        replace_existing=True,
-                        max_instances=1,
-                        coalesce=True
-                    )
-                    jobs_added = True
-                else:
-                    safe_console_print("✓ 定时刷新已禁用")
+                forward_interval_seconds = normalize_forward_check_interval_seconds()
+                scheduler.add_job(
+                    func=process_forwarding_job,
+                    trigger=build_forwarding_poll_trigger(IntervalTrigger, forward_interval_seconds, app_tzinfo),
+                    id='forward_mail',
+                    name='邮件转发轮询',
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True
+                )
+                jobs_added = True
 
                 jobs_added = add_webdav_backup_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
 
@@ -1648,33 +1766,37 @@ def scheduled_refresh_task():
 
     try:
         with app.app_context():
-            enable_scheduled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
-
-            if not enable_scheduled:
-                safe_console_print(f"[定时任务] 定时刷新已禁用，跳过执行")
+            mode = get_refresh_strategy_mode()
+            if mode == 'disabled':
+                safe_console_print("[定时任务] 自动刷新已停用，跳过执行")
                 return
 
-            use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
+            if mode == 'legacy':
+                if not is_legacy_refresh_strategy_available():
+                    safe_console_print("[定时任务] 旧版刷新策略已关闭且不可重新启用，跳过执行")
+                    return
 
-            if use_cron:
-                safe_console_print(f"[定时任务] 使用 Cron 调度，直接执行刷新...")
-                trigger_refresh_internal()
-                safe_console_print(f"[定时任务] Token 刷新完成")
+                use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
+                if not use_cron:
+                    refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
+                    last_refresh = build_refresh_stats().get('last_refresh_time')
+                    if last_refresh:
+                        last_refresh_time = datetime.fromisoformat(last_refresh)
+                        next_refresh_time = last_refresh_time + timedelta(days=refresh_interval_days)
+                        if datetime.now() < next_refresh_time:
+                            safe_console_print(
+                                f"[定时任务] 距离上次全量刷新未满 {refresh_interval_days} 天，跳过本次刷新"
+                            )
+                            return
+
+                safe_console_print("[定时任务] 使用旧周期策略，开始全量刷新...")
+                trigger_refresh_internal(due_only=False)
+                safe_console_print("[定时任务] Token 全量刷新完成")
                 return
 
-            refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
-            last_refresh = build_refresh_stats().get('last_refresh_time')
-
-        if last_refresh:
-            last_refresh_time = datetime.fromisoformat(last_refresh)
-            next_refresh_time = last_refresh_time + timedelta(days=refresh_interval_days)
-            if datetime.now() < next_refresh_time:
-                safe_console_print(f"[定时任务] 距离上次刷新未满 {refresh_interval_days} 天，跳过本次刷新")
-                return
-
-        safe_console_print(f"[定时任务] 开始执行 Token 刷新...")
-        trigger_refresh_internal()
-        safe_console_print(f"[定时任务] Token 刷新完成")
+        safe_console_print("[定时任务] 开始执行到期窗口刷新...")
+        trigger_refresh_internal(due_only=True)
+        safe_console_print("[定时任务] 到期窗口刷新完成")
 
     except Exception as e:
         safe_console_print(f"[定时任务] 执行失败：{str(e)}")
@@ -1683,10 +1805,10 @@ def scheduled_refresh_task():
 ensure_scheduler_started()
 
 
-def trigger_refresh_internal():
+def trigger_refresh_internal(*, due_only: bool = True):
     """内部触发刷新（不通过 HTTP）"""
     try:
-        result = run_full_refresh('scheduled', 'scheduled')
+        result = run_full_refresh('scheduled', 'scheduled', due_only=due_only)
     except TokenRefreshInProgressError as exc:
         safe_console_print(f"[定时任务] 跳过执行：{str(exc)}")
         return {
@@ -1696,7 +1818,10 @@ def trigger_refresh_internal():
             'failed_count': 0,
             'message': str(exc),
         }
-    safe_console_print(f"[定时任务] 刷新结果：总计 {result['total']}，成功 {result['success_count']}，失败 {result['failed_count']}")
+    safe_console_print(
+        f"[定时任务] 刷新结果：候选 {result['total']}，成功 {result['success_count']}，"
+        f"失败 {result['failed_count']}，到期时间未知 {result.get('unknown_anchor_count', 0)}"
+    )
     return result
 
 

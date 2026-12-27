@@ -8,6 +8,11 @@
     let currentMethod = 'graph';
     let selectedEmailId = null;
     let isShareReady = false;
+    let allowActions = false;
+    // 不加载邮件中的远程图片：与主站共用同一个本机偏好，默认关闭
+    const BLOCK_REMOTE_IMAGES_STORAGE_KEY = 'outlook_block_remote_images';
+    let detailEmail = null;
+    let remoteImagesAllowed = false;
 
     // --- Utility Functions ---
     function createLucideIcons() {
@@ -27,6 +32,11 @@
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#39;');
+    }
+
+    function getCsrfToken() {
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        return meta ? meta.content : '';
     }
 
     function setStatus(statusText, statusCode) {
@@ -451,8 +461,20 @@
         const body = String(email.body || '');
         const bodyType = String(email.body_type || 'text').toLowerCase();
         if (bodyType === 'html') {
-            const safeHtml = window.DOMPurify ? window.DOMPurify.sanitize(body) : escapeHtml(body);
+            const blockRemote = isRemoteImageBlockingEnabled() && !remoteImagesAllowed;
+            let safeHtml = escapeHtml(body);
+            let blocked = 0;
+            if (window.DOMPurify && blockRemote) {
+                ({ html: safeHtml, blocked } = window.RemoteContentPolicy.blockRemoteContent(body, {}));
+                safeHtml = window.RemoteContentPolicy.BLOCKING_CSP_META + safeHtml;
+            } else if (window.DOMPurify) {
+                safeHtml = window.DOMPurify.sanitize(body);
+            }
+            const notice = blocked > 0
+                ? `<div class="remote-images-notice"><span>已拦截 ${blocked} 处远程图片或样式</span><button type="button" data-load-remote-images>加载此封图片</button></div>`
+                : '';
             return `
+                ${notice}
                 <div class="iframe-container">
                     <iframe title="邮件正文" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${escapeHtml(safeHtml)}"></iframe>
                 </div>
@@ -462,6 +484,12 @@
     }
 
     function renderEmailDetail(email) {
+        if (detailEmail !== email) { // 换了一封，上一封的「加载此封图片」作废
+            detailEmail = email;
+            remoteImagesAllowed = false;
+        }
+        // 主站等其他页面可能改过这个设置，按钮按实际值显示
+        document.getElementById('remoteImagesToggleBtn')?.setAttribute('aria-pressed', String(isRemoteImageBlockingEnabled()));
         const initials = getInitials(email.from);
         const color = getAvatarColor(email.from);
         const senderName = cleanSenderName(email.from);
@@ -499,7 +527,66 @@
                     ${renderAttachments(email.attachments)}
                 </div>
             `;
+            const loadButton = detailPanel.querySelector('[data-load-remote-images]');
+            if (loadButton) {
+                loadButton.addEventListener('click', () => {
+                    remoteImagesAllowed = true;
+                    renderEmailDetail(email);
+                });
+            }
+            renderNotJunkAction(email);
             createLucideIcons();
+        }
+    }
+
+    function renderNotJunkAction(email) {
+        if (!allowActions || currentFolder !== 'junkemail') return;
+        const detailPanel = document.getElementById('shareEmailDetail');
+        const card = detailPanel ? detailPanel.querySelector('.detail-card') : null;
+        if (!card) return;
+        const actions = document.createElement('div');
+        actions.className = 'detail-actions';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'not-junk-btn';
+        button.textContent = '标为非垃圾邮件';
+        button.title = '把该邮件移回收件箱';
+        button.addEventListener('click', () => markEmailNotJunk(selectedEmailId, button));
+        actions.appendChild(button);
+        card.appendChild(actions);
+    }
+
+    async function markEmailNotJunk(emailId, button) {
+        if (!emailId || (button && button.disabled)) return;
+        const email = currentEmails.find(item => item.id === emailId);
+        if (!email) return;
+        const originalText = button.textContent;
+        button.disabled = true;
+        button.textContent = '处理中...';
+        try {
+            await requestJson(`/api/share/email/${encodeURIComponent(token)}/not-junk`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': getCsrfToken()
+                },
+                body: JSON.stringify({
+                    items: [{
+                        id: email.id,
+                        folder: 'junkemail',
+                        id_mode: email.id_mode || ''
+                    }],
+                    sender: email.from || ''
+                })
+            });
+            showToast('已移回收件箱');
+            const inboxButton = document.querySelector('#shareFolderTabs .folder-btn[data-folder="inbox"]')
+                || document.querySelector('.folder-btn[data-folder="inbox"]');
+            if (inboxButton) inboxButton.click();
+        } catch (error) {
+            showToast((error && error.message) || '操作失败，请稍后重试');
+            button.disabled = false;
+            button.textContent = originalText;
         }
     }
 
@@ -595,6 +682,49 @@
             const newTheme = isDark ? 'light' : 'dark';
             document.documentElement.setAttribute('data-theme', newTheme);
             localStorage.setItem('theme', newTheme);
+        });
+    }
+
+    let remoteImageBlockingOverride = null; // localStorage 写不进去时，本页按这个值生效
+    function isRemoteImageBlockingEnabled() {
+        if (remoteImageBlockingOverride !== null) return remoteImageBlockingOverride;
+        try {
+            return localStorage.getItem(BLOCK_REMOTE_IMAGES_STORAGE_KEY) === 'true';
+        } catch {
+            return false; // 读不了存储时按默认（关闭）
+        }
+    }
+
+    function setupRemoteImagesToggle() {
+        const toggleBtn = document.getElementById('remoteImagesToggleBtn');
+        if (!toggleBtn) return;
+        toggleBtn.setAttribute('aria-pressed', String(isRemoteImageBlockingEnabled()));
+        // 其他标签页（主站或另一个分享页）改了设置时同步按钮；改为开启时作废当前这封的放行
+        window.addEventListener('storage', (event) => {
+            if (event.key !== BLOCK_REMOTE_IMAGES_STORAGE_KEY && event.key !== null) return;
+            remoteImageBlockingOverride = null; // 其他页面已写入新设置，本页之前写入失败留下的值作废
+            const enabled = isRemoteImageBlockingEnabled();
+            toggleBtn.setAttribute('aria-pressed', String(enabled));
+            if (!enabled) return;
+            // 改为开启：作废放行，当前正文立即按新设置重新渲染
+            remoteImagesAllowed = false;
+            if (detailEmail && document.querySelector('#shareEmailDetail iframe')) renderEmailDetail(detailEmail);
+        });
+        toggleBtn.addEventListener('click', () => {
+            // 以用户看到的按钮状态为准切换
+            const enabled = toggleBtn.getAttribute('aria-pressed') !== 'true';
+            try {
+                localStorage.setItem(BLOCK_REMOTE_IMAGES_STORAGE_KEY, String(enabled));
+                remoteImageBlockingOverride = null;
+            } catch {
+                remoteImageBlockingOverride = enabled;
+                showToast('设置未能保存，只在当前页面生效');
+            }
+            toggleBtn.setAttribute('aria-pressed', String(enabled));
+            remoteImagesAllowed = false;
+            if (detailEmail && document.querySelector('#shareEmailDetail iframe')) {
+                renderEmailDetail(detailEmail);
+            }
         });
     }
 
@@ -717,6 +847,7 @@
     async function loadShareContent() {
         try {
             const status = await requestJson(`/api/share/email/${encodeURIComponent(token)}/status`);
+            allowActions = !!status.allow_actions;
             
             const titleElement = document.getElementById('shareEmailTitle');
             if (titleElement) titleElement.textContent = status.email || '邮箱分享';
@@ -770,6 +901,7 @@
     async function initializeSharePage() {
         insertGithubLink();
         setupTheme();
+        setupRemoteImagesToggle();
         setupSearch();
         setupScrollLoad();
         setupCopyEmail();
@@ -792,7 +924,9 @@
         if (folderBtn) {
             currentFolder = folderBtn.dataset.folder || 'inbox';
             document.querySelectorAll('.folder-btn').forEach(btn => {
-                btn.classList.toggle('active', btn === folderBtn);
+                const isCurrentFolder = btn.dataset.folder === currentFolder;
+                btn.classList.toggle('active', isCurrentFolder);
+                btn.setAttribute('aria-selected', isCurrentFolder ? 'true' : 'false');
             });
             loadEmails();
             

@@ -14,10 +14,10 @@ ENV PYTHONUNBUFFERED=1 \
     GUNICORN_THREADS=4 \
     IMAP_TIMEOUT=45
 
-COPY requirements.txt .
+COPY requirements.txt requirements-postgres.txt ./
 
 RUN pip install --upgrade pip && \
-    pip install -r requirements.txt && \
+    pip install -r requirements.txt -r requirements-postgres.txt && \
     pip install gunicorn
 
 COPY . .

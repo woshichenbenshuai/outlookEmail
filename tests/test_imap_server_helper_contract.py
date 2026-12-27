@@ -27,6 +27,7 @@ EXPECTED_PARAMETERS = [
     'server',
     'proxy_url',
     'fallback_proxy_urls',
+    'account_record',
 ]
 
 
@@ -55,3 +56,4 @@ def test_get_emails_imap_with_server_import_signature_matches_routes():
     assert callable(helper)
     assert list(signature.parameters) == EXPECTED_PARAMETERS
     assert signature.parameters['fallback_proxy_urls'].default is None
+    assert signature.parameters['account_record'].default is None
